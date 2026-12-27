@@ -141,6 +141,9 @@ catalysh> -o json show site list
 | `show device count` | Total device count |
 | `show device health [--device-role <role>]` | Device health scores; optional role filter (`ACCESS`, `CORE`, `DISTRIBUTION`, `BORDER ROUTER`) |
 | `show device compliance [--compliance-type <type>]` | Device compliance status |
+| `show device stats <selector>` | Current Assurance health, CPU, memory, and reachability for a device (hostname, IP, or MAC) |
+| `show device interface-stats <selector> [--problems] [--sort problems\|utilization\|name]` | Per-interface utilization, errors, and discards; `--problems` shows only ports that are down or have errors, discards, or high utilization |
+| `show device trend <selector> [--hours <n>]` | Device health, CPU, and memory over time (default: 24 hours) |
 
 ### show client
 
@@ -152,8 +155,11 @@ catalysh> -o json show site list
 | `show client list --ssid <ssid>` | Filter by SSID |
 | `show client list --client-type wired\|wireless` | Filter by connection type |
 | `show client list --site-id <id>` | Filter by site UUID |
-| `show client list --limit <n>` | Override result limit |
+| `show client list --limit <n> --offset <n>` | Page through results (limit 1–500, one-based offset) |
+| `show client count [--minutes <n>] [--site-id <id>] [--ssid <ssid>] [--client-type wired\|wireless]` | Count matching Assurance client records without fetching the full list (default: last 60 minutes) |
+| `show client count --by-type` | Report separate total, wired, and wireless counts; accepts the same time, site, and SSID filters |
 | `show client detail <mac>` | Full client detail by MAC address |
+| `show client trend <mac\|ip> [--hours <n>]` | Client health, RSSI, SNR, data rate, usage, and connected AP/switch over time (default: 24 hours) |
 | `show client enrichment network_user_id <user>` | Enrichment by network user ID |
 | `show client enrichment mac_address <mac>` | Enrichment by MAC address |
 | `show client proximity <username> [--days <n>]` | APs/locations a user has connected from (default: 14 days) |
@@ -171,6 +177,50 @@ catalysh> -o json show site list
 |---|---|
 | `show issue list` | List all issues |
 | `show issue list <search-option> <value>` | Filter issues; options: `start-time`, `end-time`, `site-id`, `device-id`, `mac-address`, `priority`, `ai-driven`, `issue-status` |
+| `show issue search [--status active\|resolved\|ignored] [--priority p1..p4] [--severity high\|medium\|low] [--entity network-device\|client\|application\|sensor]` | Search Assurance issues, newest first; also accepts `--client <mac\|ip>`, `--device <selector>`, `--site-id`, `--hours` (default 24), and `--limit` (default 50). Repeat or comma-separate values to match several |
+| `show issue detail <issue-id>` | Issue description, affected entity, and Catalyst Center's suggested actions with the commands to run |
+
+### issue
+
+These commands change issue state in Catalyst Center. They list the issues first and ask for confirmation. Use `--yes` in scripts; without it, they refuse to run when stdin is not a terminal.
+
+| Subcommand | Description |
+|---|---|
+| `issue resolve <issue-id>... [--yes]` | Mark one or more issues resolved |
+| `issue ignore <issue-id>... [--hours <n>] [--yes]` | Ignore issues for a number of hours (default: 24) |
+
+### show event
+
+| Subcommand | Description |
+|---|---|
+| `show event list --client <mac\|ip>` | Onboarding, roaming, and disconnect events for one client |
+| `show event list --device <selector>` | Events for a switch, router, or WLC; for an AP, its own events |
+| `show event list --device <ap> --ap-clients` | Wireless client events seen on an AP |
+| `show event list --family <families>` | Events across families (`switches`, `routers`, `wlc`, `ap`, `third-party`, `wired-client`, `wireless-client`); client, AP, and other device families cannot be mixed |
+| `show event list ... [--site-id <id>] [--hours <n>] [--severity <0-6>] [--failures] [--limit <n>]` | Common filters. `--severity` keeps syslog severity at that level or worse (0 = emergency, 6 = info; network devices and wired clients only). `--failures` keeps only failed events (defaults: 24 hours, 50 events) |
+| `show event detail <event-id>` | Full event detail, including the step-by-step onboarding sequence for wireless client events |
+
+### trace
+
+| Subcommand | Description |
+|---|---|
+| `trace client <mac\|ip> [--hours <n>] [--events <n>]` | Collect a client troubleshooting report in one command: client state, automated findings, the connected AP or switch (and switch port counters for wired clients), active issues with suggested actions, recent events, and a signal/health summary (defaults: 4 hours, 20 events) |
+| `trace client <mac\|ip> --dest <ip> [--dest-port <n>] [--protocol tcp\|udp]` | Also run a path trace from the client to a destination |
+
+Each section is collected independently, so one failed API call does not stop the rest of the report. Use `-o json` to save the full report for a ticket.
+
+```bash
+catalysh trace client 10.1.20.45 --hours 8
+catalysh -o json trace client aa:bb:cc:dd:ee:ff > client-trace.json
+catalysh show event list --client 10.1.20.45 --failures
+catalysh show issue search --priority p1,p2 --status active
+```
+
+### show app
+
+| Subcommand | Description |
+|---|---|
+| `show app list --site-id <building-id> [--ssid <ssid>] [--name <app>] [--hours <n>] [--sort <field>] [--limit <n>]` | Application experience for one building: health, usage, throughput, packet loss, latency, and jitter. Catalyst Center requires a building UUID (see `show site list`). Sort by `health` (worst first, default), `usage`, `loss`, `latency`, `jitter`, or `name` |
 
 ### show topology
 
@@ -187,6 +237,23 @@ catalysh> -o json show site list
 |---|---|
 | `show health network [--site-id <id>]` | Overall network health |
 | `show health client [--site-id <id>]` | Client health summary |
+
+### Terminal dashboards
+
+| Subcommand | Description |
+|---|---|
+| `tui health` | View client and site health, plus charts of devices by health and issues by priority for the selected time range |
+| `tui connections [--minutes <n>] [--site-id <id>] [--ssid <ssid>]` | View client counts by connection type (default: last 60 minutes) |
+| `tui client <mac\|ip> [--hours <n>] [--refresh <secs>]` | Live client troubleshooting view: status, findings, events, issues, and health and signal (or wired usage) charts (defaults: 4 hours, refresh every 60 seconds) |
+
+Press `r` to refresh a dashboard or `q` to exit. In `tui client`, use the arrow keys or `j`/`k` to select an event and `Enter` to show its details. `show client count` and `tui connections` use the [Catalyst Center 2.3.7.7 Assurance client count API](https://developer.cisco.com/docs/catalyst-center/2-3-7-7/retrieves-the-total-count-of-clients-by-applying-basic-filtering/). The counts are clients seen during the selected time window, not live sessions. Catalyst Center returns the total separately; it is not computed by adding the wired and wireless counts.
+
+```bash
+catalysh -o json show client count --by-type --minutes 30
+catalysh tui connections --ssid CorpWiFi
+```
+
+Commands that take `--hours` accept 1–168, because the Assurance APIs return at most 7 days of history. Times are shown in your local time zone. The event, issue, trend, application, and device statistics commands use the Catalyst Center 2.3.7.x [Assurance APIs](https://developer.cisco.com/docs/catalyst-center/2-3-7-7/).
 
 ### show wireless
 
@@ -253,6 +320,7 @@ catalysh> -o json show site list
 |---|---|
 | `show platform release` | Catalyst Center platform release information |
 | `show platform packages` | Installed platform packages |
+| `show platform health [--summary] [--domain <d>] [--subdomain <s>] [--limit <n>]` | Catalyst Center appliance health events (services, disk, and other system checks) |
 
 ### show network-settings
 

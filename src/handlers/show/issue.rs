@@ -1,8 +1,14 @@
 // src/handlers/show/issue.rs
 
+use crate::api::assurance::{
+    TimeWindow,
+    clients::resolve_client_mac,
+    issues::{self, IssueQuery},
+};
 use crate::api::issues::getissuelist;
-use crate::commands::show::issue::{IssueCommands, SearchOption};
-use crate::helpers::{command_utils, resolver, utils};
+use crate::commands::show::issue::{IssueCommands, IssueSearchArgs, SearchOption};
+use crate::helpers::{assurance_print, command_utils, http, output, resolver, utils};
+use anyhow::{Context, Result};
 use log::error;
 use std::collections::HashMap;
 
@@ -74,7 +80,56 @@ pub fn handle_issue_command(subcommand: IssueCommands) {
                     }
                 }
             }
+            IssueCommands::Search(args) => {
+                let client = http::build_client(&ctx.config)?;
+                let query = build_query(&ctx, &client, &args).await?;
+                let found = issues::search_issues(&client, &ctx.config, &ctx.token, &query)
+                    .await
+                    .context("Failed to search issues")?;
+                if output::is_json() {
+                    output::print_json(&found);
+                } else {
+                    assurance_print::print_issues(&found);
+                }
+            }
+            IssueCommands::Detail { id } => {
+                let client = http::build_client(&ctx.config)?;
+                let issue = issues::get_issue(&client, &ctx.config, &ctx.token, &id)
+                    .await
+                    .context("Failed to retrieve issue")?;
+                if output::is_json() {
+                    output::print_json(&issue);
+                } else {
+                    assurance_print::print_issue_detail(&issue);
+                }
+            }
         }
         Ok(())
     });
+}
+
+async fn build_query(
+    ctx: &command_utils::CommandContext,
+    client: &reqwest::Client,
+    args: &IssueSearchArgs,
+) -> Result<IssueQuery> {
+    let mut query = IssueQuery {
+        window: Some(TimeWindow::last_hours(args.hours)),
+        statuses: args.status.clone(),
+        priorities: args.priority.clone(),
+        severities: args.severity.clone(),
+        entity_type: args.entity,
+        site_id: args.site_id.clone(),
+        limit: args.limit as usize,
+        ..Default::default()
+    };
+    if let Some(selector) = &args.client {
+        query.mac_address =
+            Some(resolve_client_mac(client, &ctx.config, &ctx.token, selector).await?);
+    }
+    if let Some(selector) = &args.device {
+        query.network_device_id =
+            Some(resolver::resolve_device_id(&ctx.config, &ctx.token, selector).await?);
+    }
+    Ok(query)
 }

@@ -1,9 +1,11 @@
 pub mod advisory;
 pub mod ap;
+pub mod app;
 pub mod client;
 pub mod device;
 pub mod discovery;
 pub mod eox;
+pub mod event;
 pub mod health;
 pub mod issue;
 pub mod networksettings;
@@ -21,6 +23,8 @@ pub fn handle_show_command(subcommand: ShowCommands) {
         ShowCommands::Device { subcommand } => device::handle_device_command(subcommand),
         ShowCommands::Client { subcommand } => client::handle_client_command(subcommand),
         ShowCommands::Issue { subcommand } => issue::handle_issue_command(subcommand),
+        ShowCommands::Event { subcommand } => event::handle_event_command(subcommand),
+        ShowCommands::App { subcommand } => app::handle_app_command(subcommand),
         ShowCommands::Ap { subcommand } => ap::handle_ap_command(subcommand),
         ShowCommands::Site { subcommand } => site::handle_site_command(subcommand),
         ShowCommands::Topology { subcommand } => topology::handle_topology_command(subcommand),

@@ -3,8 +3,9 @@
 
 use crate::api::authentication::auth::{self, Token};
 use crate::app::config::{self, Config};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use log::error;
+use std::io::{self, BufRead, IsTerminal, Write};
 
 /// Context for executing commands that need API access
 pub struct CommandContext {
@@ -49,4 +50,20 @@ where
         let ctx = CommandContext::new().await?;
         f(ctx).await
     });
+}
+
+/// Ask a yes/no question on the terminal. Refuses to guess when stdin is not
+/// interactive so scripts must opt in explicitly (e.g. with `--yes`).
+pub fn confirm(prompt: &str) -> Result<bool> {
+    if !io::stdin().is_terminal() {
+        bail!("Confirmation required; re-run with --yes to proceed non-interactively");
+    }
+    print!("{prompt} [y/N]: ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }

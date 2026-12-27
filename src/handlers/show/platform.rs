@@ -64,6 +64,63 @@ pub fn handle_platform_command(subcommand: PlatformCommands) {
                     Err(e) => error!("Failed to retrieve packages: {}", e),
                 }
             }
+            PlatformCommands::Health {
+                summary,
+                domain,
+                subdomain,
+                limit,
+            } => {
+                let resp = platform::get_system_health(
+                    &ctx.config,
+                    &ctx.token,
+                    summary,
+                    domain.as_deref(),
+                    subdomain.as_deref(),
+                    limit,
+                )
+                .await?;
+                if crate::helpers::output::is_json() {
+                    crate::helpers::output::print_json(&resp);
+                } else if resp.health_events.is_empty() {
+                    println!(
+                        "No system health events reported by {}.",
+                        resp.host_name.as_deref().unwrap_or("Catalyst Center")
+                    );
+                } else {
+                    if let Some(host) = &resp.host_name {
+                        println!("Cluster: {host}");
+                    }
+                    let mut table = Table::new();
+                    table.add_row(row![
+                        "Time",
+                        "Severity",
+                        "Host",
+                        "Domain / subdomain",
+                        "State",
+                        "Status",
+                        "Description"
+                    ]);
+                    for e in resp.health_events {
+                        table.add_row(row![
+                            e.timestamp.as_deref().unwrap_or("N/A"),
+                            e.severity.as_deref().unwrap_or("N/A"),
+                            e.hostname.as_deref().unwrap_or("N/A"),
+                            format!(
+                                "{} / {}",
+                                e.domain.as_deref().unwrap_or("N/A"),
+                                e.sub_domain.as_deref().unwrap_or("N/A")
+                            ),
+                            e.state.as_deref().unwrap_or("N/A"),
+                            e.status.as_deref().unwrap_or("N/A"),
+                            crate::api::assurance::truncate(
+                                e.description.as_deref().unwrap_or(""),
+                                80
+                            ),
+                        ]);
+                    }
+                    table.printstd();
+                }
+            }
         }
         Ok(())
     });

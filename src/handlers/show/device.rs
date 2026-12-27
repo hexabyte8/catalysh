@@ -1,12 +1,14 @@
 // src/handlers/show/device.rs
 
+use crate::api::assurance::{TimeWindow, networkdevices, trends};
 use crate::api::devices::{
     compliance, devicecount, devicedetailenrichment, devicehealth, getdevicelist, interfaces,
 };
 use crate::commands::show::device::{
-    DeviceCommands, DeviceDetailFilter, DeviceEnrichmentFilter, DeviceListFilter,
+    DeviceCommands, DeviceDetailFilter, DeviceEnrichmentFilter, DeviceListFilter, InterfaceSort,
 };
-use crate::helpers::{command_utils, output, resolver, utils};
+use crate::helpers::{assurance_print, command_utils, http, output, resolver, utils};
+use anyhow::Context;
 use chrono::DateTime;
 use log::error;
 use prettytable::{Table, row};
@@ -220,6 +222,66 @@ Neighbors: {} ({})",
                         }
                     }
                     Err(e) => error!("Failed to retrieve device health: {}", e),
+                }
+            }
+            DeviceCommands::Stats { selector } => {
+                let client = http::build_client(&ctx.config)?;
+                let id = resolver::resolve_device_id(&ctx.config, &ctx.token, &selector).await?;
+                let device =
+                    networkdevices::get_device_metrics(&client, &ctx.config, &ctx.token, &id)
+                        .await
+                        .context("Failed to retrieve device metrics")?;
+                if output::is_json() {
+                    output::print_json(&device);
+                } else {
+                    assurance_print::print_device_metrics(&device);
+                }
+            }
+            DeviceCommands::InterfaceStats {
+                selector,
+                problems,
+                sort,
+            } => {
+                let client = http::build_client(&ctx.config)?;
+                let id = resolver::resolve_device_id(&ctx.config, &ctx.token, &selector).await?;
+                let mut stats =
+                    networkdevices::get_interface_stats(&client, &ctx.config, &ctx.token, &id)
+                        .await
+                        .context("Failed to retrieve interface statistics")?;
+                if problems {
+                    stats.retain(|i| i.problem_count() > 0.0);
+                }
+                match sort {
+                    InterfaceSort::Problems => {
+                        stats.sort_by(|a, b| b.problem_count().total_cmp(&a.problem_count()))
+                    }
+                    InterfaceSort::Utilization => {
+                        stats.sort_by(|a, b| b.peak_utilization().total_cmp(&a.peak_utilization()))
+                    }
+                    InterfaceSort::Name => stats.sort_by(|a, b| a.name.cmp(&b.name)),
+                }
+                if output::is_json() {
+                    output::print_json(&stats);
+                } else {
+                    assurance_print::print_interface_stats(&stats);
+                }
+            }
+            DeviceCommands::Trend { selector, hours } => {
+                let client = http::build_client(&ctx.config)?;
+                let id = resolver::resolve_device_id(&ctx.config, &ctx.token, &selector).await?;
+                let points = trends::device_trend(
+                    &client,
+                    &ctx.config,
+                    &ctx.token,
+                    &id,
+                    TimeWindow::last_hours(hours),
+                )
+                .await
+                .context("Failed to retrieve device trend")?;
+                if output::is_json() {
+                    output::print_json(&points);
+                } else {
+                    assurance_print::print_device_trend(&points);
                 }
             }
             DeviceCommands::Compliance { compliance_type } => {

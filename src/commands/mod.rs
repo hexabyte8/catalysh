@@ -1,12 +1,14 @@
 pub mod app;
+pub mod issue;
 pub mod run;
 pub mod show;
+pub mod trace;
 pub mod tui;
 pub mod workflow;
 
 use crate::handlers::{
-    clear_screen, handle_app_command, handle_run_command, handle_show_command, handle_tui_command,
-    handle_workflow_command,
+    clear_screen, handle_app_command, handle_issue_command, handle_run_command,
+    handle_show_command, handle_trace_command, handle_tui_command, handle_workflow_command,
 };
 use crate::helpers::output::OutputFormat;
 use clap::{Parser, Subcommand};
@@ -40,6 +42,16 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: show::ShowCommands,
     },
+    /// Resolve or ignore Assurance issues
+    Issue {
+        #[command(subcommand)]
+        subcommand: issue::IssueActionCommands,
+    },
+    /// Troubleshoot a client end to end
+    Trace {
+        #[command(subcommand)]
+        subcommand: trace::TraceCommands,
+    },
     /// Run commands on devices
     Run {
         #[command(subcommand)]
@@ -72,6 +84,8 @@ pub fn route_command(cli: Cli) {
 
     match cli.command {
         Commands::Show { subcommand } => handle_show_command(subcommand),
+        Commands::Issue { subcommand } => handle_issue_command(subcommand),
+        Commands::Trace { subcommand } => handle_trace_command(subcommand),
         Commands::Run { subcommand } => handle_run_command(subcommand),
         Commands::Workflow { subcommand } => handle_workflow_command(subcommand),
         Commands::App { subcommand } => handle_app_command(subcommand),

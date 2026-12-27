@@ -1,9 +1,15 @@
 // src/handlers/show/client.rs
 
-use crate::api::clients::{clientlist, clientproximity, getclientdetail, getclientenrichment};
+use crate::api::assurance::{TimeWindow, clients::resolve_client_mac, trends};
+use crate::api::clients::{
+    clientcount::{CountQuery, get_client_count, get_count_breakdown},
+    clientlist, clientproximity, getclientdetail, getclientenrichment,
+};
 use crate::commands::show::client::ClientCommands;
-use crate::helpers::{command_utils, resolver, utils};
+use crate::helpers::{assurance_print, command_utils, http, output, resolver, utils};
+use anyhow::Context;
 use log::error;
+use prettytable::{Table, row};
 
 pub fn handle_client_command(subcommand: ClientCommands) {
     command_utils::execute_with_context(|ctx| async move {
@@ -60,6 +66,7 @@ pub fn handle_client_command(subcommand: ClientCommands) {
                 client_type,
                 site_id,
                 limit,
+                offset,
             } => {
                 match clientlist::get_client_list(
                     &ctx.config,
@@ -68,10 +75,10 @@ pub fn handle_client_command(subcommand: ClientCommands) {
                     ipv4.as_deref(),
                     None,
                     ssid.as_deref(),
-                    client_type.as_deref(),
+                    client_type,
                     site_id.as_deref(),
                     limit,
-                    0,
+                    offset,
                 )
                 .await
                 {
@@ -81,6 +88,62 @@ pub fn handle_client_command(subcommand: ClientCommands) {
                     Err(e) => {
                         error!("Failed to retrieve client list: {}", e);
                     }
+                }
+            }
+            ClientCommands::Count {
+                scope,
+                client_type,
+                by_type,
+            } => {
+                let client = http::build_client(&ctx.config)?;
+                let query = CountQuery::recent(
+                    scope.minutes,
+                    scope.site_id.as_deref(),
+                    scope.ssid.as_deref(),
+                );
+                if by_type {
+                    let counts =
+                        get_count_breakdown(&client, &ctx.config, &ctx.token, &query).await?;
+                    if output::is_json() {
+                        output::print_json(&counts);
+                    } else {
+                        print_counts(&[
+                            ("Total", counts.total),
+                            ("Wired", counts.wired),
+                            ("Wireless", counts.wireless),
+                        ]);
+                    }
+                } else {
+                    let count =
+                        get_client_count(&client, &ctx.config, &ctx.token, &query, client_type)
+                            .await?;
+                    if output::is_json() {
+                        output::print_json(&count);
+                    } else {
+                        print_counts(&[(
+                            client_type.map_or("Total", |t| t.api_value()),
+                            count.count,
+                        )]);
+                    }
+                }
+            }
+            ClientCommands::Trend { client, hours } => {
+                let http_client = http::build_client(&ctx.config)?;
+                let mac =
+                    resolve_client_mac(&http_client, &ctx.config, &ctx.token, &client).await?;
+                let points = trends::client_trend(
+                    &http_client,
+                    &ctx.config,
+                    &ctx.token,
+                    &mac,
+                    TimeWindow::last_hours(hours),
+                )
+                .await
+                .context("Failed to retrieve client trend")?;
+                if output::is_json() {
+                    output::print_json(&points);
+                } else {
+                    assurance_print::print_client_trend(&points);
                 }
             }
             ClientCommands::Proximity { username, days } => {
@@ -118,4 +181,13 @@ pub fn handle_client_command(subcommand: ClientCommands) {
         }
         Ok(())
     });
+}
+
+fn print_counts(counts: &[(&str, u64)]) {
+    let mut table = Table::new();
+    table.add_row(row!["Client Type", "Count"]);
+    for (label, count) in counts {
+        table.add_row(row![label, count]);
+    }
+    table.printstd();
 }

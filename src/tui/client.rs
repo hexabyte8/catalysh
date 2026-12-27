@@ -1,0 +1,541 @@
+// src/tui/client.rs
+// Live troubleshooting view for one client: connection, findings, events,
+// issues and signal/health history. Data refreshes in the background.
+
+use std::io::IsTerminal;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, ensure};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap},
+};
+use tokio::{runtime::Runtime, task::JoinHandle};
+
+use super::common::{Series, TerminalSession, latest_token, render_chart};
+use crate::api::assurance::{
+    TimeWindow,
+    clienttrace::{ClientTrace, collect_client_trace},
+    format_ms, format_number, format_opt_ms, truncate,
+};
+use crate::helpers::{assurance_print::event_result, command_utils::CommandContext, http};
+
+const EVENT_LIMIT: usize = 100;
+
+struct App {
+    selector: String,
+    hours: u32,
+    refresh: Option<Duration>,
+    trace: Option<std::result::Result<ClientTrace, String>>,
+    fetched_at: Option<Instant>,
+    events: TableState,
+    show_detail: bool,
+}
+
+impl App {
+    fn events(&self) -> &[crate::api::assurance::events::AssuranceEvent] {
+        match &self.trace {
+            Some(Ok(trace)) => trace.events.data.as_deref().unwrap_or_default(),
+            _ => &[],
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let len = self.events().len();
+        if len == 0 {
+            self.events.select(None);
+            return;
+        }
+        let current = self.events.selected().unwrap_or(0) as isize;
+        self.events
+            .select(Some((current + delta).clamp(0, len as isize - 1) as usize));
+    }
+}
+
+type Fetch = JoinHandle<Result<ClientTrace>>;
+
+pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
+    ensure!(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        "The client dashboard requires an interactive terminal"
+    );
+    let runtime = Runtime::new()?;
+    let ctx = runtime.block_on(CommandContext::new())?;
+    let client = http::build_client(&ctx.config)?;
+    // Fail fast on an unknown client before taking over the terminal.
+    let first = runtime.block_on(collect_client_trace(
+        &client,
+        &ctx.config,
+        &ctx.token,
+        &selector,
+        TimeWindow::last_hours(hours),
+        EVENT_LIMIT,
+    ))?;
+
+    let spawn_fetch = || -> Fetch {
+        let (client, config, token, selector) = (
+            client.clone(),
+            ctx.config.clone(),
+            latest_token(&ctx.token),
+            selector.clone(),
+        );
+        runtime.spawn(async move {
+            collect_client_trace(
+                &client,
+                &config,
+                &token,
+                &selector,
+                TimeWindow::last_hours(hours),
+                EVENT_LIMIT,
+            )
+            .await
+        })
+    };
+
+    let mut app = App {
+        selector: selector.clone(),
+        hours,
+        refresh: (refresh_secs > 0).then(|| Duration::from_secs(refresh_secs)),
+        trace: Some(Ok(first)),
+        fetched_at: Some(Instant::now()),
+        events: TableState::default(),
+        show_detail: false,
+    };
+    app.move_selection(0);
+
+    let mut session = TerminalSession::start("client")?;
+    let mut pending: Option<Fetch> = None;
+    loop {
+        if let Some(task) = pending.take_if(|t| t.is_finished()) {
+            app.trace = Some(match runtime.block_on(task)? {
+                Ok(trace) => Ok(trace),
+                Err(e) => Err(format!("{e:#}")),
+            });
+            app.fetched_at = Some(Instant::now());
+            app.move_selection(0);
+        }
+        if pending.is_none()
+            && let (Some(every), Some(at)) = (app.refresh, app.fetched_at)
+            && at.elapsed() >= every
+        {
+            pending = Some(spawn_fetch());
+        }
+
+        session
+            .terminal
+            .draw(|frame| draw(frame, &mut app, pending.is_some()))?;
+
+        if event::poll(Duration::from_millis(150))?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            match key.code {
+                KeyCode::Esc if app.show_detail => app.show_detail = false,
+                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Ok(());
+                }
+                KeyCode::Char('r') if pending.is_none() => pending = Some(spawn_fetch()),
+                KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
+                KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
+                KeyCode::PageUp => app.move_selection(-10),
+                KeyCode::PageDown => app.move_selection(10),
+                KeyCode::Enter => app.show_detail = !app.show_detail && !app.events().is_empty(),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn draw(frame: &mut Frame, app: &mut App, loading: bool) {
+    let trace = match &app.trace {
+        Some(Ok(trace)) => trace,
+        Some(Err(error)) => {
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "Could not load {}: {error}\n\nr: retry | q: quit",
+                    app.selector
+                ))
+                .wrap(Wrap { trim: true })
+                .block(Block::bordered().title("Catalysh - Client")),
+                frame.area(),
+            );
+            return;
+        }
+        None => return,
+    };
+    let findings = trace.findings();
+
+    let areas = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(6),
+            Constraint::Length((findings.len().clamp(1, 5) + 2) as u16),
+            Constraint::Min(8),
+            Constraint::Length(10),
+            Constraint::Length(1),
+        ])
+        .split(frame.area());
+
+    draw_header(frame, areas[0], trace);
+    draw_findings(frame, areas[1], &findings);
+
+    let middle = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+        .split(areas[2]);
+    draw_events(frame, middle[0], trace, &mut app.events);
+    draw_issues(frame, middle[1], trace);
+    draw_trends(frame, areas[3], trace);
+
+    let age = app
+        .fetched_at
+        .map(|t| format!("updated {}s ago", t.elapsed().as_secs()))
+        .unwrap_or_default();
+    let status = if loading {
+        "Refreshing…".to_string()
+    } else {
+        let auto = app
+            .refresh
+            .map(|d| format!(" (auto every {}s)", d.as_secs()))
+            .unwrap_or_default();
+        format!(
+            "Last {}h, {age}{auto} | ↑↓ select event | Enter: details | r: refresh | q: quit",
+            app.hours
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(status).style(Style::default().fg(Color::DarkGray)),
+        areas[4],
+    );
+
+    if app.show_detail
+        && let Some(event) = app
+            .events
+            .selected()
+            .and_then(|i| trace.events.data.as_ref()?.get(i))
+    {
+        let area = centered(frame.area(), 80, 60);
+        let mut lines = vec![
+            Line::from(Span::styled(
+                format!(
+                    "{}  {}",
+                    format_opt_ms(event.timestamp),
+                    event.name.as_deref().unwrap_or("")
+                ),
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(format!("Result: {}", event_result(event))),
+            Line::from(format!("Where:  {}", event.location())),
+        ];
+        for (label, value) in [
+            ("Reason", &event.reason_description),
+            ("Sub-reason", &event.sub_reason_description),
+            ("Details", &event.details),
+            ("Roam type", &event.roam_type),
+            ("WLC", &event.wlc_name),
+            ("VLAN", &event.vlan_id),
+        ] {
+            if let Some(v) = value.as_deref().filter(|v| !v.is_empty()) {
+                lines.push(Line::from(format!("{label}: {v}")));
+            }
+        }
+        if let (Some(rssi), snr) = (event.assoc_rssi, event.assoc_snr) {
+            lines.push(Line::from(format!(
+                "Assoc RSSI/SNR: {rssi} dBm / {} dB",
+                snr.map_or("?".into(), |s| s.to_string())
+            )));
+        }
+        if let Some(id) = &event.id {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("show event detail {id}"),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: true })
+                .block(Block::bordered().title(" Event (Esc to close) ")),
+            area,
+        );
+    }
+}
+
+fn draw_header(frame: &mut Frame, area: Rect, trace: &ClientTrace) {
+    let c = &trace.client;
+    let conn = c.connection.as_ref();
+    let dev = c.connected_network_device.as_ref();
+    let s = |v: Option<&str>| v.filter(|s| !s.is_empty()).unwrap_or("N/A").to_string();
+    let status = s(c.connection_status.as_deref());
+    let status_color = if status.eq_ignore_ascii_case("connected") {
+        Color::Green
+    } else {
+        Color::Red
+    };
+    let health = c.health.as_ref().and_then(|h| h.overall_score);
+    let health_color = match health {
+        Some(8..) => Color::Green,
+        Some(4..=7) => Color::Yellow,
+        Some(_) => Color::Red,
+        None => Color::DarkGray,
+    };
+    // Only show optional identity fields that Catalyst Center actually reported.
+    let present = |parts: &[Option<String>]| {
+        parts
+            .iter()
+            .flatten()
+            .filter(|p| !p.is_empty())
+            .fold(String::new(), |acc, p| acc + "  " + p)
+    };
+    let mac = s(c.mac_address.as_deref());
+    let name = c.name.clone().filter(|n| !n.is_empty() && *n != mac);
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                name.clone().unwrap_or_else(|| mac.clone()),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(present(&[
+                name.map(|_| mac.clone()),
+                c.ipv4_address.clone(),
+                c.client_type.clone(),
+                c.user_id.as_ref().map(|u| format!("user {u}")),
+            ])),
+        ]),
+        Line::from(vec![
+            Span::raw("Status "),
+            Span::styled(status, Style::default().fg(status_color)),
+            Span::raw("   Health "),
+            Span::styled(
+                health.map_or("N/A".into(), |h| format!("{h}/10")),
+                Style::default().fg(health_color),
+            ),
+            Span::raw(present(&[c.os_type.clone(), c.vendor.clone()])),
+        ]),
+        Line::from(format!(
+            "Connected to {} {}   VLAN {}",
+            s(dev.and_then(|d| d.connected_network_device_name.as_deref())),
+            dev.and_then(|d| d.interface_name.as_deref()).unwrap_or(""),
+            s(conn.and_then(|c| c.vlan_id.as_deref())),
+        )),
+        Line::from(match conn.filter(|_| !trace.is_wired()) {
+            Some(conn) => format!(
+                "SSID {}   {} ch {}   RSSI {} dBm   SNR {} dB   rate {}",
+                s(conn.ssid.as_deref()),
+                s(conn.band.as_deref()),
+                s(conn.channel.as_deref()),
+                format_number(conn.rssi, 0),
+                format_number(conn.snr, 0),
+                format_number(conn.data_rate, 0),
+            ),
+            None => format!("Site {}", s(c.site_hierarchy.as_deref())),
+        }),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title("Catalysh - Client")),
+        area,
+    );
+}
+
+fn draw_findings(frame: &mut Frame, area: Rect, findings: &[String]) {
+    let lines: Vec<Line> = if findings.is_empty() {
+        vec![Line::styled(
+            "Nothing abnormal detected.",
+            Style::default().fg(Color::Green),
+        )]
+    } else {
+        findings
+            .iter()
+            .map(|f| Line::styled(format!("• {f}"), Style::default().fg(Color::Yellow)))
+            .collect()
+    };
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .block(Block::bordered().title("Findings")),
+        area,
+    );
+}
+
+fn draw_events(frame: &mut Frame, area: Rect, trace: &ClientTrace, state: &mut TableState) {
+    let block = Block::bordered().title("Events (newest first)");
+    if let Some(error) = &trace.events.error {
+        frame.render_widget(
+            Paragraph::new(format!("Unavailable: {error}"))
+                .wrap(Wrap { trim: true })
+                .block(block),
+            area,
+        );
+        return;
+    }
+    let rows: Vec<Row> = trace
+        .events
+        .data
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|e| {
+            let style = if e.is_failure() {
+                Style::default().fg(Color::Red)
+            } else {
+                Style::default()
+            };
+            Row::new(vec![
+                Cell::from(e.timestamp.map(format_ms).unwrap_or_default()),
+                Cell::from(e.name.clone().unwrap_or_default()),
+                Cell::from(event_result(e)),
+                Cell::from(truncate(&e.location(), 30)),
+            ])
+            .style(style)
+        })
+        .collect();
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(19),
+            Constraint::Percentage(30),
+            Constraint::Percentage(25),
+            Constraint::Percentage(45),
+        ],
+    )
+    .header(
+        Row::new(vec!["Time", "Event", "Result", "Where"]).style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+    )
+    .block(block)
+    .row_highlight_style(Style::default().bg(Color::Blue).fg(Color::White));
+    frame.render_stateful_widget(table, area, state);
+}
+
+fn draw_issues(frame: &mut Frame, area: Rect, trace: &ClientTrace) {
+    let block = Block::bordered().title("Issues");
+    let lines: Vec<Line> = match (&trace.issues.data, &trace.issues.error) {
+        (_, Some(error)) => vec![Line::from(format!("Unavailable: {error}"))],
+        (Some(issues), _) if !issues.is_empty() => issues
+            .iter()
+            .flat_map(|i| {
+                let color = match i.priority.as_deref() {
+                    Some("P1") | Some("P2") => Color::Red,
+                    _ => Color::Yellow,
+                };
+                let mut lines = vec![Line::from(vec![
+                    Span::styled(
+                        format!("{} ", i.priority.as_deref().unwrap_or("--")),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(format!(
+                        "[{}] {}",
+                        i.status.as_deref().unwrap_or("?"),
+                        i.title()
+                    )),
+                ])];
+                if let Some(action) = i
+                    .suggested_actions
+                    .first()
+                    .and_then(|a| a.message.as_deref())
+                {
+                    lines.push(Line::styled(
+                        format!("   → {action}"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                lines
+            })
+            .collect(),
+        _ => vec![Line::styled(
+            "No issues.",
+            Style::default().fg(Color::Green),
+        )],
+    };
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+        area,
+    );
+}
+
+fn draw_trends(frame: &mut Frame, area: Rect, trace: &ClientTrace) {
+    let halves = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(area);
+    let points = trace.trend.data.as_deref().unwrap_or_default();
+    let series = |name: &'static str, function: &str, color: Color| Series {
+        name,
+        color,
+        points: points
+            .iter()
+            .filter_map(|p| p.aggregate(name, function).map(|v| (p.timestamp as f64, v)))
+            .collect(),
+    };
+    let error = trace
+        .trend
+        .error
+        .as_deref()
+        .map(|e| format!("Unavailable: {e}"));
+    render_chart(
+        frame,
+        halves[0],
+        "Health score",
+        trace.window,
+        &[series("overallScore", "avg", Color::Green)],
+        error.as_deref(),
+    );
+    let signal = if trace.is_wired() {
+        vec![Series {
+            name: "usage MB",
+            color: Color::Cyan,
+            points: points
+                .iter()
+                .filter_map(|p| {
+                    p.aggregate("usage", "sum")
+                        .map(|v| (p.timestamp as f64, v / 1_048_576.0))
+                })
+                .collect(),
+        }]
+    } else {
+        vec![
+            series("rssi", "avg", Color::Cyan),
+            series("snr", "avg", Color::Magenta),
+        ]
+    };
+    render_chart(
+        frame,
+        halves[1],
+        if trace.is_wired() {
+            "Usage"
+        } else {
+            "RSSI dBm / SNR dB"
+        },
+        trace.window,
+        &signal,
+        error.as_deref(),
+    );
+}
+
+fn centered(area: Rect, width_pct: u16, height_pct: u16) -> Rect {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - height_pct) / 2),
+            Constraint::Percentage(height_pct),
+            Constraint::Min(0),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - width_pct) / 2),
+            Constraint::Percentage(width_pct),
+            Constraint::Min(0),
+        ])
+        .split(vertical[1])[1]
+}

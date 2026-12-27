@@ -17,6 +17,9 @@ use ratatui::{
 };
 use serde::Deserialize;
 
+use super::common::{Series, latest_token, render_chart};
+use crate::api::assurance::{TimeWindow, TrendPoint, trends};
+use crate::api::authentication::auth;
 use crate::api::authentication::auth::Token;
 use crate::app::config::Config;
 use crate::helpers::{command_utils::CommandContext, http};
@@ -85,6 +88,9 @@ pub struct HealthApp {
     pub site_table_state: TableState,
     pub loading: bool,
     pub error: Option<String>,
+    pub window: TimeWindow,
+    pub device_trend: std::result::Result<Vec<TrendPoint>, String>,
+    pub issue_trend: std::result::Result<Vec<TrendPoint>, String>,
 }
 
 impl HealthApp {
@@ -100,6 +106,9 @@ impl HealthApp {
             site_table_state,
             loading: false,
             error: None,
+            window: TimeWindow::last_hours(1),
+            device_trend: Ok(Vec::new()),
+            issue_trend: Ok(Vec::new()),
         }
     }
 
@@ -198,8 +207,29 @@ struct SiteHealthItem {
 }
 
 async fn fetch_data(app: &mut HealthApp, config: &Config, token: &Token) {
+    let token = &latest_token(token);
     app.loading = true;
     app.error = None;
+
+    // Trend charts are independent of the snapshot data; their errors are shown in place.
+    app.window = TimeWindow {
+        start_time: app.time_range.millis_ago().max(0) as u64,
+        end_time: crate::helpers::utils::current_timestamp(),
+    };
+    match http::build_client(config) {
+        Ok(client) => {
+            let (devices, issues) = tokio::join!(
+                trends::device_health_trend(&client, config, token, app.window),
+                trends::issue_priority_trend(&client, config, token, app.window),
+            );
+            app.device_trend = devices.map_err(|e| format!("{e:#}"));
+            app.issue_trend = issues.map_err(|e| format!("{e:#}"));
+        }
+        Err(e) => {
+            app.device_trend = Err(e.to_string());
+            app.issue_trend = Err(e.to_string());
+        }
+    }
 
     let result = async {
         let client = http::build_client(config)?;
@@ -374,13 +404,19 @@ fn ui(frame: &mut Frame, app: &mut HealthApp) {
     );
     frame.render_widget(tabs, areas[1]);
 
+    let body = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(8), Constraint::Length(12)])
+        .split(areas[2]);
+    let charts = body[1];
     let main = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
-        .split(areas[2]);
+        .split(body[0]);
 
     render_client_health(frame, main[0], app);
     render_site_health(frame, main[1], app);
+    render_trends(frame, charts, app);
 
     let status_text = if app.loading {
         "Loading…".to_string()
@@ -396,6 +432,82 @@ fn ui(frame: &mut Frame, app: &mut HealthApp) {
         Paragraph::new(status_text).style(Style::default().fg(Color::DarkGray)),
         areas[3],
     );
+}
+
+fn render_trends(frame: &mut Frame, area: Rect, app: &HealthApp) {
+    let halves = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(area);
+
+    let device_series = |points: &[TrendPoint]| {
+        [
+            ("good", "goodDeviceCount", Color::Green),
+            ("fair", "fairDeviceCount", Color::Yellow),
+            ("poor", "poorDeviceCount", Color::Red),
+        ]
+        .map(|(name, attribute, color)| Series {
+            name,
+            color,
+            points: points
+                .iter()
+                .filter_map(|p| p.attribute_f64(attribute).map(|v| (p.timestamp as f64, v)))
+                .collect(),
+        })
+    };
+    let issue_series = |points: &[TrendPoint]| {
+        [
+            ("P1", Color::Red),
+            ("P2", Color::LightRed),
+            ("P3", Color::Yellow),
+            ("P4", Color::Blue),
+        ]
+        .map(|(name, color)| Series {
+            name,
+            color,
+            points: points
+                .iter()
+                .map(|p| (p.timestamp as f64, trends::issues_with_priority(p, name)))
+                .collect(),
+        })
+    };
+
+    match &app.device_trend {
+        Ok(points) => render_chart(
+            frame,
+            halves[0],
+            "Devices by health",
+            app.window,
+            &device_series(points),
+            None,
+        ),
+        Err(e) => render_chart(
+            frame,
+            halves[0],
+            "Devices by health",
+            app.window,
+            &[],
+            Some(&format!("Unavailable: {e}")),
+        ),
+    }
+    match &app.issue_trend {
+        Ok(points) => render_chart(
+            frame,
+            halves[1],
+            "Issues by priority",
+            app.window,
+            &issue_series(points),
+            None,
+        ),
+        Err(e) => render_chart(
+            frame,
+            halves[1],
+            "Issues by priority",
+            app.window,
+            &[],
+            Some(&format!("Unavailable: {e}")),
+        ),
+    }
 }
 
 fn render_client_health(frame: &mut Frame, area: Rect, app: &HealthApp) {
@@ -507,6 +619,7 @@ pub fn launch_health_tui() -> Result<()> {
     let ctx = runtime.block_on(CommandContext::new())?;
 
     enable_raw_mode()?;
+    auth::set_interactive(false);
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
@@ -514,6 +627,7 @@ pub fn launch_health_tui() -> Result<()> {
 
     let mut app = HealthApp::new();
     let result = run_app(&mut terminal, &mut app, &ctx.config, &ctx.token);
+    auth::set_interactive(true);
 
     disable_raw_mode()?;
     execute!(

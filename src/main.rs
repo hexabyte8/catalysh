@@ -6,6 +6,9 @@ mod commands;
 mod handlers;
 mod tui;
 
+#[cfg(test)]
+mod test_support;
+
 use clap::Parser;
 use clap_repl::ClapEditor;
 use clap_repl::reedline::{DefaultPrompt, DefaultPromptSegment, FileBackedHistory};
