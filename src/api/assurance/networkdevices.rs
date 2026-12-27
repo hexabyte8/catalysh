@@ -1,0 +1,160 @@
+// src/api/assurance/networkdevices.rs
+// Assurance device metrics and interface statistics.
+
+use super::{DataResponse, PagedResponse};
+use crate::api::authentication::auth::Token;
+use crate::app::config::Config;
+use crate::helpers::http;
+use anyhow::Result;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+const INTERFACE_PAGE_LIMIT: usize = 500;
+const MAX_INTERFACE_PAGES: usize = 20;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceMetrics {
+    pub overall_health_score: Option<f64>,
+    pub cpu_utilization: Option<f64>,
+    pub cpu_score: Option<f64>,
+    pub memory_utilization: Option<f64>,
+    pub memory_score: Option<f64>,
+    pub avg_temperature: Option<f64>,
+    pub max_temperature: Option<f64>,
+    pub discard_score: Option<f64>,
+    #[serde(default, deserialize_with = "super::null_default")]
+    pub discard_interfaces: Vec<String>,
+    pub error_score: Option<f64>,
+    #[serde(default, deserialize_with = "super::null_default")]
+    pub error_interfaces: Vec<String>,
+    pub inter_device_link_score: Option<f64>,
+    #[serde(default, deserialize_with = "super::null_default")]
+    pub inter_device_connected_down_interfaces: Vec<String>,
+    pub link_utilization_score: Option<f64>,
+    #[serde(default, deserialize_with = "super::null_default")]
+    pub high_link_utilization_interfaces: Vec<String>,
+    pub ap_count: Option<f64>,
+    pub noise_score: Option<f64>,
+    pub utilization_score: Option<f64>,
+    pub interference_score: Option<f64>,
+    pub air_quality_score: Option<f64>,
+    #[serde(flatten)]
+    pub other: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssuranceDevice {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub management_ip_address: Option<String>,
+    pub device_family: Option<String>,
+    pub device_role: Option<String>,
+    pub platform_id: Option<String>,
+    pub software_version: Option<String>,
+    pub communication_state: Option<String>,
+    pub collection_status: Option<String>,
+    pub site_hierarchy: Option<String>,
+    pub up_time: Option<i64>,
+    pub last_boot_time: Option<i64>,
+    pub maintenance_mode_enabled: Option<bool>,
+    pub wired_client_count: Option<i64>,
+    pub wireless_client_count: Option<i64>,
+    pub client_count: Option<i64>,
+    pub port_count: Option<i64>,
+    pub metrics_details: Option<DeviceMetrics>,
+    #[serde(flatten)]
+    pub other: BTreeMap<String, serde_json::Value>,
+}
+
+/// Current inventory plus health metrics for one device.
+pub async fn get_device_metrics(
+    client: &Client,
+    config: &Config,
+    token: &Token,
+    device_id: &str,
+) -> Result<AssuranceDevice> {
+    let url = format!(
+        "{}/dna/data/api/v1/networkDevices/{}",
+        config.dnac_url, device_id
+    );
+    let params = [("view", "configuration"), ("view", "metrics")];
+    let resp: DataResponse<AssuranceDevice> =
+        http::get_authenticated_with_query(client, config, token, &url, &params).await?;
+    Ok(resp.response)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterfaceStats {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub admin_status: Option<String>,
+    pub oper_status: Option<String>,
+    pub speed: Option<String>,
+    pub duplex_oper: Option<String>,
+    pub port_mode: Option<String>,
+    pub vlan_id: Option<String>,
+    pub rx_utilization: Option<f64>,
+    pub tx_utilization: Option<f64>,
+    pub rx_rate: Option<f64>,
+    pub tx_rate: Option<f64>,
+    pub rx_error: Option<f64>,
+    pub tx_error: Option<f64>,
+    pub rx_discards: Option<f64>,
+    pub tx_discards: Option<f64>,
+    pub timestamp: Option<i64>,
+    #[serde(flatten)]
+    pub other: BTreeMap<String, serde_json::Value>,
+}
+
+impl InterfaceStats {
+    pub fn problem_count(&self) -> f64 {
+        [
+            self.rx_error,
+            self.tx_error,
+            self.rx_discards,
+            self.tx_discards,
+        ]
+        .into_iter()
+        .flatten()
+        .sum()
+    }
+
+    pub fn peak_utilization(&self) -> f64 {
+        self.rx_utilization
+            .unwrap_or(0.0)
+            .max(self.tx_utilization.unwrap_or(0.0))
+    }
+}
+
+/// Configuration and traffic/error statistics for every interface on a device.
+pub async fn get_interface_stats(
+    client: &Client,
+    config: &Config,
+    token: &Token,
+    device_id: &str,
+) -> Result<Vec<InterfaceStats>> {
+    let url = format!("{}/dna/data/api/v1/interfaces", config.dnac_url);
+    let mut interfaces = Vec::new();
+    for page in 0..MAX_INTERFACE_PAGES {
+        let params = [
+            ("networkDeviceId", device_id.to_string()),
+            ("view", "configuration".to_string()),
+            ("view", "statistics".to_string()),
+            ("limit", INTERFACE_PAGE_LIMIT.to_string()),
+            ("offset", (page * INTERFACE_PAGE_LIMIT + 1).to_string()),
+        ];
+        let resp: PagedResponse<InterfaceStats> =
+            http::get_authenticated_with_query(client, config, token, &url, &params).await?;
+        let received = resp.response.len();
+        interfaces.extend(resp.response);
+        if received < INTERFACE_PAGE_LIMIT {
+            break;
+        }
+    }
+    Ok(interfaces)
+}

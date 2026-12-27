@@ -1,5 +1,6 @@
 // src/api/clients/clientlist.rs
 
+use super::ClientType;
 use crate::api::authentication::auth::Token;
 use crate::app::config::Config;
 use crate::helpers::http;
@@ -176,7 +177,7 @@ pub async fn get_client_list(
     ipv4: Option<&str>,
     ipv6: Option<&str>,
     ssid: Option<&str>,
-    client_type: Option<&str>,
+    client_type: Option<ClientType>,
     site_id: Option<&str>,
     limit: u32,
     offset: u32,
@@ -202,7 +203,7 @@ pub async fn get_client_list(
         req = req.query(&[("ssid", s)]);
     }
     if let Some(t) = client_type {
-        req = req.query(&[("type", t)]);
+        req = req.query(&[("type", t.api_value())]);
     }
     if let Some(sid) = site_id {
         req = req.query(&[("siteId", sid)]);

@@ -1,4 +1,5 @@
 pub mod advisory;
+pub mod assurance;
 pub mod authentication;
 pub mod clients;
 pub mod commandrunner;

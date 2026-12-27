@@ -4,7 +4,7 @@
 use crate::api::authentication::auth::{self, Token};
 use crate::app::config::Config;
 use anyhow::{Result, anyhow};
-use reqwest::{Certificate, Client};
+use reqwest::{Certificate, Client, RequestBuilder, StatusCode};
 
 /// Build a `reqwest::Client` respecting the SSL verification setting and any
 /// custom CA certificates installed via `app config install-cert`.
@@ -59,27 +59,10 @@ pub async fn get_authenticated<T>(
 where
     T: serde::de::DeserializeOwned,
 {
-    let mut current_token = token.clone();
-
-    loop {
-        let resp = client
-            .get(url)
-            .header("X-Auth-Token", &current_token.value)
-            .send()
-            .await?;
-
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            eprintln!("Token expired. Reauthenticating...");
-            current_token = auth::authenticate(config).await?;
-            continue;
-        }
-
-        if !resp.status().is_success() {
-            return Err(anyhow!("Request to {} failed: {}", url, resp.status()));
-        }
-
-        return Ok(resp.json::<T>().await?);
-    }
+    send_authenticated(config, token, url, |token| {
+        client.get(url).header("X-Auth-Token", token)
+    })
+    .await
 }
 
 /// Send an authenticated GET request with query parameters, reauthenticating once on 401.
@@ -94,26 +77,103 @@ where
     T: serde::de::DeserializeOwned,
     Q: serde::Serialize + ?Sized,
 {
-    let mut current_token = token.clone();
+    send_authenticated(config, token, url, |token| {
+        client.get(url).header("X-Auth-Token", token).query(query)
+    })
+    .await
+}
 
-    loop {
-        let resp = client
-            .get(url)
-            .header("X-Auth-Token", &current_token.value)
-            .query(query)
-            .send()
-            .await?;
+/// Send an authenticated JSON POST request, reauthenticating once on 401.
+pub async fn post_authenticated<T, B>(
+    client: &Client,
+    config: &Config,
+    token: &Token,
+    url: &str,
+    body: &B,
+) -> Result<T>
+where
+    T: serde::de::DeserializeOwned,
+    B: serde::Serialize + ?Sized,
+{
+    send_authenticated(config, token, url, |token| {
+        client.post(url).header("X-Auth-Token", token).json(body)
+    })
+    .await
+}
 
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+async fn send_authenticated<T>(
+    config: &Config,
+    token: &Token,
+    url: &str,
+    build: impl Fn(&str) -> RequestBuilder,
+) -> Result<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let mut resp = build(&token.value).send().await?;
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        if auth::is_interactive() {
             eprintln!("Token expired. Reauthenticating...");
-            current_token = auth::authenticate(config).await?;
-            continue;
         }
+        let token = auth::reauthenticate(config, &token.value).await?;
+        resp = build(&token.value).send().await?;
+    }
 
-        if !resp.status().is_success() {
-            return Err(anyhow!("Request to {} failed: {}", url, resp.status()));
-        }
+    let status = resp.status();
+    let body = resp.text().await?;
+    if !status.is_success() {
+        let detail = body.trim();
+        return Err(if detail.is_empty() {
+            anyhow!("Request to {} failed: {}", url, status)
+        } else {
+            let detail: String = detail.chars().take(500).collect();
+            anyhow!("Request to {} failed: {}: {}", url, status, detail)
+        });
+    }
 
-        return Ok(resp.json::<T>().await?);
+    // Some Catalyst Center endpoints answer 204 or an empty body when there is no data.
+    let body = if body.trim().is_empty() { "{}" } else { &body };
+    serde_json::from_str(body).map_err(|e| anyhow!("Unexpected response from {}: {}", url, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::MockServer;
+
+    #[tokio::test]
+    async fn includes_the_controller_error_message_and_accepts_empty_bodies() {
+        let server = MockServer::start(|req| match req.path.as_str() {
+            "/bad" => (400, r#"{"error":"startTime must be within 7 days"}"#.into()),
+            _ => (204, String::new()),
+        })
+        .await;
+        let url = |p: &str| format!("{}{p}", server.config.dnac_url);
+
+        let err = get_authenticated::<serde_json::Value>(
+            &server.client,
+            &server.config,
+            &server.token,
+            &url("/bad"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("400") && err.contains("startTime must be within 7 days"),
+            "{err}"
+        );
+
+        let empty: serde_json::Value = post_authenticated(
+            &server.client,
+            &server.config,
+            &server.token,
+            &url("/empty"),
+            &serde_json::json!({"a": 1}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty, serde_json::json!({}));
+        assert_eq!(server.requests()[1].body, serde_json::json!({"a": 1}));
     }
 }

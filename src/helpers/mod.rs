@@ -1,3 +1,4 @@
+pub mod assurance_print;
 pub mod command_utils;
 pub mod http;
 pub mod output;

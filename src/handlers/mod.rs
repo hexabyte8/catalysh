@@ -1,14 +1,18 @@
 pub mod app;
+pub mod issue;
 pub mod run;
 pub mod show;
+pub mod trace;
 pub mod tui;
 pub mod workflow;
 
 use std::process::Command;
 
 pub use app::handle_app_command;
+pub use issue::handle_issue_command;
 pub use run::handle_run_command;
 pub use show::handle_show_command;
+pub use trace::handle_trace_command;
 pub use tui::handle_tui_command;
 pub use workflow::handle_workflow_command;
 

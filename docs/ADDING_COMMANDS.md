@@ -76,6 +76,10 @@ pub async fn get_vlans(config: &Config, token: &Token) -> Result<Vec<Vlan>> {
 - Return `anyhow::Result<T>` and propagate errors with `?` or `anyhow!`.
 - Inner response wrappers (`VlanResponse`) do not need to be `pub` or `Serialize`.
 - Use `#[serde(rename_all = "camelCase")]` to match the Catalyst Center JSON field names.
+- For new endpoints, prefer `http::get_authenticated` / `http::post_authenticated`: they re-authenticate once on HTTP 401, include the controller's error body in failures, and accept empty responses.
+- Assurance (`/dna/data/api/v1/...`) helpers live in `src/api/assurance/` (shared time windows, MAC normalization, paging and trend types). Shared table output for them is in `src/helpers/assurance_print.rs`.
+- Commands that change controller state go under their own top-level group (for example, `issue resolve`), not `show`, and must call `command_utils::confirm` unless the user passes `--yes`.
+- `src/test_support.rs` provides an in-process `MockServer` for `#[tokio::test]` request and paging tests.
 
 ---
 

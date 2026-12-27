@@ -1,6 +1,7 @@
 // src/commands/show/device.rs
 
-use clap::Subcommand;
+use crate::api::assurance::hours_arg;
+use clap::{Subcommand, ValueEnum};
 
 #[derive(Debug, Subcommand)]
 pub enum DeviceCommands {
@@ -32,12 +33,46 @@ pub enum DeviceCommands {
         #[arg(long)]
         device_role: Option<String>,
     },
+    /// Show live CPU, memory, temperature and health metrics for a device
+    Stats {
+        /// Hostname, management IP address, MAC address, or serial
+        selector: String,
+    },
+    /// Show per-interface utilization, errors and discards
+    InterfaceStats {
+        /// Hostname, management IP address, MAC address, or serial
+        selector: String,
+        /// Only interfaces with errors or discards
+        #[arg(long)]
+        problems: bool,
+        /// Sort order
+        #[arg(long, value_enum, default_value_t = InterfaceSort::Problems)]
+        sort: InterfaceSort,
+    },
+    /// Show health, CPU and memory over time for a device
+    Trend {
+        /// Hostname, management IP address, MAC address, or serial
+        selector: String,
+        /// Hours of history (1-168)
+        #[arg(long, default_value_t = 24, value_parser = hours_arg)]
+        hours: u32,
+    },
     /// Show device compliance status
     Compliance {
         /// Optional compliance type filter
         #[arg(long)]
         compliance_type: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum InterfaceSort {
+    /// Most errors and discards first
+    Problems,
+    /// Busiest first
+    Utilization,
+    /// Interface name
+    Name,
 }
 
 #[derive(Debug, Subcommand)]

@@ -1,0 +1,351 @@
+// src/api/assurance/issues.rs
+// Assurance issues with suggested actions, plus resolve/ignore lifecycle actions.
+
+use super::{DataResponse, PagedResponse, TimeWindow};
+use crate::api::authentication::auth::Token;
+use crate::app::config::Config;
+use crate::helpers::http;
+use anyhow::Result;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+const PAGE_LIMIT: usize = 25;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum IssueStatus {
+    Active,
+    Resolved,
+    Ignored,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum IssuePriority {
+    P1,
+    P2,
+    P3,
+    P4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum IssueSeverity {
+    High,
+    Medium,
+    Low,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum IssueEntity {
+    NetworkDevice,
+    Client,
+    Application,
+    Sensor,
+}
+
+fn value_name<T: clap::ValueEnum>(value: T) -> String {
+    value
+        .to_possible_value()
+        .map(|v| v.get_name().to_string())
+        .unwrap_or_default()
+}
+
+impl IssuePriority {
+    fn api_value(self) -> String {
+        value_name(self).to_ascii_uppercase()
+    }
+}
+
+impl IssueEntity {
+    fn api_value(self) -> String {
+        value_name(self).replace('-', " ")
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestedStep {
+    pub command: Option<String>,
+    pub description: Option<String>,
+    pub entity_id: Option<String>,
+    pub step_type: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestedAction {
+    pub message: Option<String>,
+    #[serde(default, deserialize_with = "super::null_default")]
+    pub steps: Vec<SuggestedStep>,
+}
+
+/// Issue-specific context such as `managementIpAddr` or `areaName`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IssueAttribute {
+    pub key: Option<String>,
+    pub value: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssuranceIssue {
+    pub issue_id: Option<String>,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub summary: Option<String>,
+    pub priority: Option<String>,
+    pub severity: Option<String>,
+    pub device_type: Option<String>,
+    pub category: Option<String>,
+    pub entity_type: Option<String>,
+    pub entity_id: Option<String>,
+    pub first_occurred_time: Option<i64>,
+    pub most_recent_occurred_time: Option<i64>,
+    pub status: Option<String>,
+    pub updated_by: Option<String>,
+    pub updated_time: Option<i64>,
+    pub notes: Option<String>,
+    pub site_hierarchy: Option<String>,
+    #[serde(default, deserialize_with = "super::null_default")]
+    pub suggested_actions: Vec<SuggestedAction>,
+    #[serde(default, deserialize_with = "super::null_default")]
+    pub additional_attributes: Vec<IssueAttribute>,
+    #[serde(flatten)]
+    pub other: BTreeMap<String, serde_json::Value>,
+}
+
+impl AssuranceIssue {
+    pub fn title(&self) -> &str {
+        self.summary
+            .as_deref()
+            .or(self.name.as_deref())
+            .unwrap_or("N/A")
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IssueQuery {
+    pub window: Option<TimeWindow>,
+    pub statuses: Vec<IssueStatus>,
+    pub priorities: Vec<IssuePriority>,
+    pub severities: Vec<IssueSeverity>,
+    pub entity_type: Option<IssueEntity>,
+    pub mac_address: Option<String>,
+    pub network_device_id: Option<String>,
+    pub site_id: Option<String>,
+    pub limit: usize,
+}
+
+impl IssueQuery {
+    fn params(&self, offset: usize, page_limit: usize) -> Vec<(&'static str, String)> {
+        let mut params = vec![
+            ("limit", page_limit.to_string()),
+            ("offset", offset.to_string()),
+            ("sortBy", "mostRecentOccurredTime".to_string()),
+            ("order", "desc".to_string()),
+        ];
+        if let Some(window) = self.window {
+            params.push(("startTime", window.start_time.to_string()));
+            params.push(("endTime", window.end_time.to_string()));
+        }
+        params.extend(self.statuses.iter().map(|s| ("status", value_name(*s))));
+        params.extend(self.priorities.iter().map(|p| ("priority", p.api_value())));
+        params.extend(self.severities.iter().map(|s| ("severity", value_name(*s))));
+        if let Some(entity) = self.entity_type {
+            params.push(("entityType", entity.api_value()));
+        }
+        if let Some(mac) = &self.mac_address {
+            params.push(("macAddress", mac.clone()));
+        }
+        if let Some(id) = &self.network_device_id {
+            params.push(("networkDeviceId", id.clone()));
+        }
+        if let Some(id) = &self.site_id {
+            params.push(("siteId", id.clone()));
+        }
+        params
+    }
+}
+
+pub async fn search_issues(
+    client: &Client,
+    config: &Config,
+    token: &Token,
+    query: &IssueQuery,
+) -> Result<Vec<AssuranceIssue>> {
+    let url = format!("{}/dna/data/api/v1/assuranceIssues", config.dnac_url);
+    let mut issues = Vec::new();
+    while issues.len() < query.limit {
+        let page_limit = (query.limit - issues.len()).min(PAGE_LIMIT);
+        let params = query.params(issues.len() + 1, page_limit);
+        let page: PagedResponse<AssuranceIssue> =
+            http::get_authenticated_with_query(client, config, token, &url, &params).await?;
+        let received = page.response.len();
+        issues.extend(page.response);
+        if received < page_limit {
+            break;
+        }
+    }
+    Ok(issues)
+}
+
+pub async fn get_issue(
+    client: &Client,
+    config: &Config,
+    token: &Token,
+    id: &str,
+) -> Result<AssuranceIssue> {
+    let url = format!("{}/dna/data/api/v1/assuranceIssues/{}", config.dnac_url, id);
+    let resp: DataResponse<AssuranceIssue> =
+        http::get_authenticated(client, config, token, &url).await?;
+    Ok(resp.response)
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LifecycleResult {
+    #[serde(default, deserialize_with = "super::null_default")]
+    pub successful_issue_ids: Vec<String>,
+    #[serde(default, deserialize_with = "super::null_default")]
+    pub failure_issue_ids: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LifecycleRequest<'a> {
+    issue_ids: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ignore_hours: Option<u32>,
+}
+
+pub async fn resolve_issues(
+    client: &Client,
+    config: &Config,
+    token: &Token,
+    ids: &[String],
+) -> Result<LifecycleResult> {
+    let url = format!(
+        "{}/dna/intent/api/v1/assuranceIssues/resolve",
+        config.dnac_url
+    );
+    let body = LifecycleRequest {
+        issue_ids: ids,
+        ignore_hours: None,
+    };
+    let resp: DataResponse<LifecycleResult> =
+        http::post_authenticated(client, config, token, &url, &body).await?;
+    Ok(resp.response)
+}
+
+pub async fn ignore_issues(
+    client: &Client,
+    config: &Config,
+    token: &Token,
+    ids: &[String],
+    hours: u32,
+) -> Result<LifecycleResult> {
+    let url = format!(
+        "{}/dna/intent/api/v1/assuranceIssues/ignore",
+        config.dnac_url
+    );
+    let body = LifecycleRequest {
+        issue_ids: ids,
+        ignore_hours: Some(hours),
+    };
+    let resp: DataResponse<LifecycleResult> =
+        http::post_authenticated(client, config, token, &url, &body).await?;
+    Ok(resp.response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::MockServer;
+
+    #[tokio::test]
+    async fn maps_filters_to_documented_values_and_pages_by_25() {
+        let server = MockServer::start(|req| {
+            let limit: usize = req.param("limit").unwrap().parse().unwrap();
+            let issues: Vec<_> = (0..limit)
+                .map(|_| {
+                    serde_json::json!({
+                        "issueId": "i",
+                        "suggestedActions": null,
+                        "additionalAttributes": [{"key": "managementIpAddr", "value": "10.0.0.1"}]
+                    })
+                })
+                .collect();
+            (200, serde_json::json!({"response": issues}).to_string())
+        })
+        .await;
+        let query = IssueQuery {
+            statuses: vec![IssueStatus::Active],
+            priorities: vec![IssuePriority::P1, IssuePriority::P2],
+            severities: vec![IssueSeverity::High],
+            entity_type: Some(IssueEntity::NetworkDevice),
+            mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
+            limit: 30,
+            ..Default::default()
+        };
+        let issues = search_issues(&server.client, &server.config, &server.token, &query)
+            .await
+            .unwrap();
+        assert_eq!(issues.len(), 30);
+        assert_eq!(
+            issues[0].additional_attributes[0].key.as_deref(),
+            Some("managementIpAddr")
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        let first = &requests[0];
+        assert_eq!(first.params("priority"), ["P1", "P2"]);
+        assert_eq!(first.param("status"), Some("active"));
+        assert_eq!(first.param("severity"), Some("high"));
+        assert_eq!(first.param("entityType"), Some("network device"));
+        assert_eq!(first.param("macAddress"), Some("AA:BB:CC:DD:EE:FF"));
+        assert_eq!(
+            (first.param("offset"), first.param("limit")),
+            (Some("1"), Some("25"))
+        );
+        assert_eq!(
+            (requests[1].param("offset"), requests[1].param("limit")),
+            (Some("26"), Some("5"))
+        );
+    }
+
+    #[tokio::test]
+    async fn sends_lifecycle_requests_to_the_intent_api() {
+        let server = MockServer::start(|_| {
+            (
+                200,
+                r#"{"response":{"successfulIssueIds":["a"],"failureIssueIds":["b"]}}"#.into(),
+            )
+        })
+        .await;
+        let ids = vec!["a".to_string(), "b".to_string()];
+        let resolved = resolve_issues(&server.client, &server.config, &server.token, &ids)
+            .await
+            .unwrap();
+        ignore_issues(&server.client, &server.config, &server.token, &ids, 8)
+            .await
+            .unwrap();
+        assert_eq!(resolved.failure_issue_ids, ["b"]);
+        let requests = server.requests();
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(
+            requests[0].path,
+            "/dna/intent/api/v1/assuranceIssues/resolve"
+        );
+        assert_eq!(
+            requests[0].body,
+            serde_json::json!({"issueIds": ["a", "b"]})
+        );
+        assert_eq!(
+            requests[1].path,
+            "/dna/intent/api/v1/assuranceIssues/ignore"
+        );
+        assert_eq!(
+            requests[1].body,
+            serde_json::json!({"issueIds": ["a", "b"], "ignoreHours": 8})
+        );
+    }
+}

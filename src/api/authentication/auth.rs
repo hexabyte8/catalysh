@@ -3,6 +3,7 @@ use crate::app::config::{Config, CredentialMode};
 use crate::helpers::utils;
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, params};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use reqwest::Client;
 use rpassword;
@@ -22,15 +23,52 @@ pub struct Token {
     pub expires_at: u64,
 }
 
+/// Cleared while a full-screen TUI owns the terminal, so re-authentication never prompts
+/// for a password or prints over the dashboard.
+static INTERACTIVE: AtomicBool = AtomicBool::new(true);
+/// Serializes logins so concurrent requests that all hit a 401 share one new token.
+static LOGIN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub fn set_interactive(interactive: bool) {
+    INTERACTIVE.store(interactive, Ordering::Relaxed);
+}
+
+pub fn is_interactive() -> bool {
+    INTERACTIVE.load(Ordering::Relaxed)
+}
+
+/// The stored token, if it has not expired yet. Never contacts the controller.
+pub fn cached_token() -> Option<Token> {
+    load_token()
+        .ok()
+        .flatten()
+        .filter(|token| token.expires_at > utils::current_timestamp())
+}
+
 pub async fn authenticate(config: &Config) -> Result<Token> {
-    // Check for existing token
-    if let Some(token) = load_token()?
-        && token.expires_at > utils::current_timestamp()
+    if let Some(token) = cached_token() {
+        return Ok(token);
+    }
+    let _guard = LOGIN.lock().await;
+    if let Some(token) = cached_token() {
+        return Ok(token);
+    }
+    login(config).await
+}
+
+/// Called after the controller rejected `stale`. Logs in again unless another request
+/// already replaced that token.
+pub async fn reauthenticate(config: &Config, stale: &str) -> Result<Token> {
+    let _guard = LOGIN.lock().await;
+    if let Some(token) = cached_token()
+        && token.value != stale
     {
         return Ok(token);
     }
+    login(config).await
+}
 
-    // Token is missing or expired — resolve the password
+async fn login(config: &Config) -> Result<Token> {
     let password = match config.credential_mode {
         CredentialMode::StoreOnDevice => {
             let auth_storage = AuthStorage::new(crate::app::config::get_credentials_db_path())?;
@@ -45,6 +83,11 @@ pub async fn authenticate(config: &Config) -> Result<Token> {
                     ));
                 }
             }
+        }
+        CredentialMode::SessionOnly if !is_interactive() => {
+            return Err(anyhow!(
+                "Session expired; exit the dashboard and run a command to log in again"
+            ));
         }
         CredentialMode::SessionOnly => {
             rpassword::prompt_password(format!("Password for {}: ", config.username))
@@ -81,7 +124,7 @@ pub async fn authenticate(config: &Config) -> Result<Token> {
     let token_resp: TokenResponse = resp.json().await?;
 
     let obtained_at = utils::current_timestamp();
-    let expires_at = obtained_at + 60 * 60; // Token valid for 1 hour
+    let expires_at = obtained_at + 60 * 60 * 1000; // Token valid for 1 hour (timestamps are ms)
 
     let token = Token {
         value: token_resp.Token,

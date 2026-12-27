@@ -1,9 +1,11 @@
 pub mod advisory;
 pub mod ap;
+pub mod app;
 pub mod client;
 pub mod device;
 pub mod discovery;
 pub mod eox;
+pub mod event;
 pub mod health;
 pub mod issue;
 pub mod networksettings;
@@ -28,6 +30,16 @@ pub enum ShowCommands {
     Client {
         #[command(subcommand)]
         subcommand: client::ClientCommands,
+    },
+    /// Show Assurance events for clients, devices and access points
+    Event {
+        #[command(subcommand)]
+        subcommand: event::EventCommands,
+    },
+    /// Show application experience
+    App {
+        #[command(subcommand)]
+        subcommand: app::AppCommands,
     },
     /// Show issues in Catalyst Center
     Issue {
