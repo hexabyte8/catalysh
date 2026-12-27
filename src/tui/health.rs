@@ -18,7 +18,7 @@ use ratatui::{
 use serde::Deserialize;
 
 use super::common::{Series, latest_token, render_chart};
-use crate::api::assurance::{TimeWindow, TrendPoint, trends};
+use crate::api::assurance::{MAX_WINDOW_HOURS, TimeWindow, TrendPoint, trends};
 use crate::api::authentication::auth;
 use crate::api::authentication::auth::Token;
 use crate::app::config::Config;
@@ -39,6 +39,15 @@ impl TimeRange {
             Self::H24 => "24h",
             Self::D7 => "7d",
             Self::D30 => "30d",
+        }
+    }
+
+    fn hours(&self) -> u32 {
+        match self {
+            Self::H3 => 3,
+            Self::H24 => 24,
+            Self::D7 => 7 * 24,
+            Self::D30 => 30 * 24,
         }
     }
 
@@ -212,9 +221,13 @@ async fn fetch_data(app: &mut HealthApp, config: &Config, token: &Token) {
     app.error = None;
 
     // Trend charts are independent of the snapshot data; their errors are shown in place.
+    // Assurance trend APIs reject ranges over 7 days, so the 30d view charts the last 7 days.
+    let end_time = crate::helpers::utils::current_timestamp();
+    let max_window_ms = MAX_WINDOW_HOURS as u64 * 3_600_000;
     app.window = TimeWindow {
-        start_time: app.time_range.millis_ago().max(0) as u64,
-        end_time: crate::helpers::utils::current_timestamp(),
+        start_time: (app.time_range.millis_ago().max(0) as u64)
+            .max(end_time.saturating_sub(max_window_ms)),
+        end_time,
     };
     match http::build_client(config) {
         Ok(client) => {
@@ -472,11 +485,20 @@ fn render_trends(frame: &mut Frame, area: Rect, app: &HealthApp) {
         })
     };
 
+    let limited = app.time_range.hours() > MAX_WINDOW_HOURS;
+    let title = |name: &str| {
+        if limited {
+            format!("{name} (last 7d, API limit)")
+        } else {
+            name.to_string()
+        }
+    };
+    let (device_title, issue_title) = (title("Devices by health"), title("Issues by priority"));
     match &app.device_trend {
         Ok(points) => render_chart(
             frame,
             halves[0],
-            "Devices by health",
+            &device_title,
             app.window,
             &device_series(points),
             None,
@@ -484,7 +506,7 @@ fn render_trends(frame: &mut Frame, area: Rect, app: &HealthApp) {
         Err(e) => render_chart(
             frame,
             halves[0],
-            "Devices by health",
+            &device_title,
             app.window,
             &[],
             Some(&format!("Unavailable: {e}")),
@@ -494,7 +516,7 @@ fn render_trends(frame: &mut Frame, area: Rect, app: &HealthApp) {
         Ok(points) => render_chart(
             frame,
             halves[1],
-            "Issues by priority",
+            &issue_title,
             app.window,
             &issue_series(points),
             None,
@@ -502,7 +524,7 @@ fn render_trends(frame: &mut Frame, area: Rect, app: &HealthApp) {
         Err(e) => render_chart(
             frame,
             halves[1],
-            "Issues by priority",
+            &issue_title,
             app.window,
             &[],
             Some(&format!("Unavailable: {e}")),

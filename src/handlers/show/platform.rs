@@ -102,7 +102,12 @@ pub fn handle_platform_command(subcommand: PlatformCommands) {
                     ]);
                     for e in resp.health_events {
                         table.add_row(row![
-                            e.timestamp.as_deref().unwrap_or("N/A"),
+                            match e.timestamp.as_deref() {
+                                Some(t) => t
+                                    .parse::<i64>()
+                                    .map_or(t.to_string(), crate::api::assurance::format_ms),
+                                None => "N/A".to_string(),
+                            },
                             e.severity.as_deref().unwrap_or("N/A"),
                             e.hostname.as_deref().unwrap_or("N/A"),
                             format!(
