@@ -226,7 +226,7 @@ async fn fetch_issue_page(
     http::get_authenticated_with_query(client, config, token, url, params).await
 }
 
-/// Issues matching `query`, newest first, up to `query.limit`. The API returns at most
+/// Issues matching `query`, newest first, up to `query.limit` (`usize::MAX` for all). The API returns at most
 /// 25 issues per request, so this follows every page; once the first page reports the
 /// total, the remaining pages are fetched a few at a time in parallel.
 pub async fn search_issues(
@@ -258,7 +258,8 @@ pub async fn search_issues(
                 issues.extend(page?.response);
             }
         }
-        // Without a total, keep reading until a short page.
+        // Without a total, keep reading until a short page, or a page with nothing new
+        // (a server that ignores `offset` would otherwise repeat the same page forever).
         None if !short => loop {
             if issues.len() >= query.limit {
                 break;
@@ -273,8 +274,13 @@ pub async fn search_issues(
             )
             .await?;
             let received = page.response.len();
+            let new = page.response.iter().any(|i| {
+                i.issue_id
+                    .as_ref()
+                    .is_none_or(|id| !issues.iter().any(|seen| seen.issue_id.as_ref() == Some(id)))
+            });
             issues.extend(page.response);
-            if received < page_limit {
+            if received < page_limit || !new {
                 break;
             }
         },
@@ -413,6 +419,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn without_a_total_reads_until_a_short_or_repeated_page() {
+        // 60 issues with no page count: three requests, the last one short.
+        let server = MockServer::start(|req| {
+            let offset: usize = req.param("offset").unwrap().parse().unwrap();
+            let limit: usize = req.param("limit").unwrap().parse().unwrap();
+            let issues: Vec<_> = (offset..(offset + limit).min(61))
+                .map(|n| serde_json::json!({"issueId": format!("i{n}")}))
+                .collect();
+            (200, serde_json::json!({"response": issues}).to_string())
+        })
+        .await;
+        let query = IssueQuery {
+            limit: usize::MAX,
+            ..Default::default()
+        };
+        let issues = search_issues(&server.client, &server.config, &server.token, &query)
+            .await
+            .unwrap();
+        assert_eq!(issues.len(), 60);
+        assert_eq!(server.requests().len(), 3);
+
+        // A server that ignores offset returns the same full page every time.
+        let server = MockServer::start(|_| {
+            let issues: Vec<_> = (0..25)
+                .map(|n| serde_json::json!({"issueId": format!("i{n}")}))
+                .collect();
+            (200, serde_json::json!({"response": issues}).to_string())
+        })
+        .await;
+        let issues = search_issues(&server.client, &server.config, &server.token, &query)
+            .await
+            .unwrap();
+        assert_eq!(issues.len(), 25);
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
     async fn reads_every_page_the_reported_total_allows() {
         let server = MockServer::start(|req| {
             let offset: usize = req.param("offset").unwrap().parse().unwrap();
@@ -427,7 +470,7 @@ mod tests {
         })
         .await;
         let query = IssueQuery {
-            limit: 5000,
+            limit: usize::MAX,
             ..Default::default()
         };
         let issues = search_issues(&server.client, &server.config, &server.token, &query)

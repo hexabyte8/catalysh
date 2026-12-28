@@ -35,9 +35,6 @@ use reqwest::Client;
 
 pub type Loaded<T> = std::result::Result<T, String>;
 
-/// Most issues fetched for one site or device.
-pub const ISSUE_LIMIT: usize = 5000;
-
 /// Background work a view needs; the dashboard runs it and replies with `Loaded`.
 pub enum Request {
     SiteIssues {
@@ -108,7 +105,8 @@ impl Request {
                 statuses: vec![IssueStatus::Active],
                 site_hierarchy_id: site.map(|id| format!("*{id}*")),
                 network_device_id: device,
-                limit: ISSUE_LIMIT,
+                // Every page Catalyst Center reports; issue lists are not capped.
+                limit: usize::MAX,
                 ..Default::default()
             };
             Reply::Issues(
@@ -268,7 +266,7 @@ impl Panel {
             Panel::Site(p) => p.title.clone(),
             Panel::Device(p) => p.device.name.clone().unwrap_or_else(|| "Device".into()),
             Panel::Issue(p) => truncate(p.issue.title(), 40),
-            Panel::Issues(p) => count_label("Active issues", &p.issues, ISSUE_LIMIT)
+            Panel::Issues(p) => count_label("Active issues", &p.issues, usize::MAX)
                 .trim()
                 .to_string(),
             Panel::Triage(p) => format!("Run commands: {}", p.name),
@@ -968,7 +966,7 @@ fn render_site(frame: &mut Frame, area: Rect, p: &mut SitePanel, health: Vec<Lin
         .split(area);
     let titles = vec![
         Line::from(" Health "),
-        Line::from(count_label("Issues", &p.issues, ISSUE_LIMIT)),
+        Line::from(count_label("Issues", &p.issues, usize::MAX)),
         Line::from(count_label("Devices", &p.devices, MAX_SITE_DEVICES)),
     ];
     frame.render_widget(
@@ -1264,7 +1262,7 @@ fn render_device(frame: &mut Frame, area: Rect, p: &mut DevicePanel) {
     frame.render_widget(Paragraph::new(lines), rows[0]);
     frame.render_widget(
         Paragraph::new(heading(
-            count_label("Active issues", &p.issues, ISSUE_LIMIT)
+            count_label("Active issues", &p.issues, usize::MAX)
                 .trim()
                 .to_string(),
         )),
