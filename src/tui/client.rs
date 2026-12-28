@@ -16,11 +16,12 @@ use ratatui::{
 };
 use tokio::{runtime::Runtime, task::JoinHandle};
 
-use super::common::{Series, TerminalSession, centered, latest_token, render_chart};
+use super::common::{Series, TerminalSession, centered, latest_token, render_chart, scroll_key};
 use crate::api::assurance::{
     TimeWindow,
     clients::{MAX_USER_DEVICES, find_user_devices, is_username, pick_user_device},
     clienttrace::{ClientTrace, collect_client_trace},
+    events::{AssuranceEvent, get_event},
     format_ms, format_number, format_opt_ms, truncate,
 };
 use crate::helpers::{assurance_print::event_result, command_utils::CommandContext, http};
@@ -44,7 +45,13 @@ struct App {
     trace: Option<std::result::Result<ClientTrace, String>>,
     fetched_at: Option<Instant>,
     events: TableState,
-    show_detail: bool,
+    detail: Option<EventDetail>,
+}
+
+struct EventDetail {
+    summary: AssuranceEvent,
+    full: Option<Result<AssuranceEvent>>,
+    scroll: u16,
 }
 
 impl App {
@@ -86,7 +93,7 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
             &ctx.token,
             &selector,
             false,
-            TimeWindow::last_hours(24),
+            TimeWindow::last_hours(hours),
             MAX_USER_DEVICES,
         ))?;
         let best = pick_user_device(&selector, &found)?;
@@ -153,13 +160,19 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
         trace: Some(Ok(first)),
         fetched_at: Some(Instant::now()),
         events: TableState::default(),
-        show_detail: false,
+        detail: None,
     };
     app.move_selection(0);
 
     let mut session = TerminalSession::start("client")?;
     let mut pending: Option<Fetch> = None;
+    let mut detail_fetch: Option<JoinHandle<Result<AssuranceEvent>>> = None;
     loop {
+        if let Some(task) = detail_fetch.take_if(|t| t.is_finished())
+            && let Some(detail) = &mut app.detail
+        {
+            detail.full = Some(runtime.block_on(task)?);
+        }
         if let Some(task) = pending.take_if(|t| t.is_finished()) {
             let (index, result) = runtime.block_on(task)?;
             // Ignore a trace for a device the user has already switched away from.
@@ -176,20 +189,33 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
             pending = Some(spawn_fetch(app.device, app.devices[app.device].mac.clone()));
         }
 
-        session
-            .terminal
-            .draw(|frame| draw(frame, &mut app, pending.is_some()))?;
+        session.terminal.draw(|frame| {
+            draw(frame, &mut app, pending.is_some());
+            if let Some(detail) = &app.detail {
+                draw_event_detail(frame, detail);
+            }
+        })?;
 
         if event::poll(Duration::from_millis(150))?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
             match key.code {
-                KeyCode::Esc if app.show_detail => app.show_detail = false,
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                KeyCode::Char('q') => return Ok(()),
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Ok(());
                 }
+                code if app.detail.is_some() => {
+                    if matches!(code, KeyCode::Esc | KeyCode::Enter) {
+                        app.detail = None;
+                        if let Some(task) = detail_fetch.take() {
+                            task.abort();
+                        }
+                    } else if let Some(detail) = &mut app.detail {
+                        scroll_key(&mut detail.scroll, code);
+                    }
+                }
+                KeyCode::Esc => return Ok(()),
                 KeyCode::Char('r') if pending.is_none() => {
                     pending = Some(spawn_fetch(app.device, app.devices[app.device].mac.clone()));
                 }
@@ -201,7 +227,6 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
                         (app.device + n - 1) % n
                     };
                     app.trace = None;
-                    app.show_detail = false;
                     app.events.select(None);
                     if let Some(old) = pending.take() {
                         old.abort();
@@ -212,7 +237,22 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
                 KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
                 KeyCode::PageUp => app.move_selection(-10),
                 KeyCode::PageDown => app.move_selection(10),
-                KeyCode::Enter => app.show_detail = !app.show_detail && !app.events().is_empty(),
+                KeyCode::Enter => {
+                    if let Some(summary) = app.events.selected().and_then(|i| app.events().get(i)) {
+                        if let Some(id) = summary.id.clone().filter(|id| !id.is_empty()) {
+                            let (client, config, token) =
+                                (client.clone(), ctx.config.clone(), latest_token(&ctx.token));
+                            detail_fetch = Some(runtime.spawn(async move {
+                                get_event(&client, &config, &token, &id).await
+                            }));
+                        }
+                        app.detail = Some(EventDetail {
+                            summary: summary.clone(),
+                            full: None,
+                            scroll: 0,
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -329,59 +369,42 @@ fn draw(frame: &mut Frame, app: &mut App, loading: bool) {
         Paragraph::new(status).style(Style::default().fg(Color::DarkGray)),
         areas[4],
     );
+}
 
-    if app.show_detail
-        && let Some(event) = app
-            .events
-            .selected()
-            .and_then(|i| trace.events.data.as_ref()?.get(i))
-    {
-        let area = centered(frame.area(), 80, 60);
-        let mut lines = vec![
-            Line::from(Span::styled(
-                format!(
-                    "{}  {}",
-                    format_opt_ms(event.timestamp),
-                    event.name.as_deref().unwrap_or("")
-                ),
-                Style::default().add_modifier(Modifier::BOLD),
-            )),
-            Line::from(format!("Result: {}", event_result(event))),
-            Line::from(format!("Where:  {}", event.location())),
-        ];
-        for (label, value) in [
-            ("Reason", &event.reason_description),
-            ("Sub-reason", &event.sub_reason_description),
-            ("Details", &event.details),
-            ("Roam type", &event.roam_type),
-            ("WLC", &event.wlc_name),
-            ("VLAN", &event.vlan_id),
-        ] {
-            if let Some(v) = value.as_deref().filter(|v| !v.is_empty()) {
-                lines.push(Line::from(format!("{label}: {v}")));
-            }
+fn draw_event_detail(frame: &mut Frame, detail: &EventDetail) {
+    let area = centered(frame.area(), 90, 85);
+    let event = match &detail.full {
+        Some(Ok(event)) => event,
+        _ => &detail.summary,
+    };
+    let status = match &detail.full {
+        Some(Ok(_)) => String::new(),
+        Some(Err(e)) => format!("Could not load full event: {e:#}\nShowing timeline data.\n"),
+        None if detail.summary.id.as_deref().is_none_or(str::is_empty) => {
+            "No event ID returned; showing timeline data.\n".into()
         }
-        if let (Some(rssi), snr) = (event.assoc_rssi, event.assoc_snr) {
-            lines.push(Line::from(format!(
-                "Assoc RSSI/SNR: {rssi} dBm / {} dB",
-                snr.map_or("?".into(), |s| s.to_string())
-            )));
-        }
-        if let Some(id) = &event.id {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                format!("show event detail {id}"),
-                Style::default().fg(Color::DarkGray),
-            )));
-        }
-        frame.render_widget(Clear, area);
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: true })
-                .block(Block::bordered().title(" Event (Esc to close) ")),
-            area,
-        );
+        None => "Loading full event; showing timeline data.\n".into(),
+    };
+    let mut fields = serde_json::to_value(event).unwrap_or_default();
+    if let Some(fields) = fields.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
     }
+    let text = format!(
+        "{status}{}  {}\nResult: {}  |  Where: {}\n\n{}",
+        format_opt_ms(event.timestamp),
+        event.name.as_deref().unwrap_or("Event"),
+        event_result(event),
+        event.location(),
+        serde_json::to_string_pretty(&fields).unwrap_or_default()
+    );
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(text)
+            .wrap(Wrap { trim: false })
+            .scroll((detail.scroll, 0))
+            .block(Block::bordered().title(" Event details | PgUp/PgDn: scroll | Esc: back ")),
+        area,
+    );
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, trace: &ClientTrace) {
@@ -481,7 +504,17 @@ fn draw_findings(frame: &mut Frame, area: Rect, findings: &[String]) {
 }
 
 fn draw_events(frame: &mut Frame, area: Rect, trace: &ClientTrace, state: &mut TableState) {
-    let block = Block::bordered().title("Events (newest first)");
+    let title = if trace
+        .events
+        .data
+        .as_ref()
+        .is_some_and(|events| events.len() >= EVENT_LIMIT)
+    {
+        format!("Events (latest {EVENT_LIMIT}; limit reached)")
+    } else {
+        "Events (newest first)".into()
+    };
+    let block = Block::bordered().title(title);
     if let Some(error) = &trace.events.error {
         frame.render_widget(
             Paragraph::new(format!("Unavailable: {error}"))

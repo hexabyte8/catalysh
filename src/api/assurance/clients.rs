@@ -140,10 +140,9 @@ pub fn pick_user_device<'a>(
     devices: &'a UserDevices,
 ) -> Result<&'a ClientListItem> {
     let names = devices.usernames();
-    let best = devices
-        .clients
-        .first()
-        .ok_or_else(|| anyhow!("No client found for username '{username}' in the last 24 hours"))?;
+    let best = devices.clients.first().ok_or_else(|| {
+        anyhow!("No client found for username '{username}' in the requested time range")
+    })?;
     let best_is_exact = best
         .username
         .as_deref()

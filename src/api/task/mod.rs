@@ -57,6 +57,15 @@ pub async fn list_tasks(
 
 pub async fn get_task(config: &Config, token: &Token, task_id: &str) -> Result<TaskDetailResponse> {
     let client = http::build_client(config)?;
+    get_task_with_client(&client, config, token, task_id).await
+}
+
+pub async fn get_task_with_client(
+    client: &reqwest::Client,
+    config: &Config,
+    token: &Token,
+    task_id: &str,
+) -> Result<TaskDetailResponse> {
     let url = format!("{}/dna/intent/api/v1/task/{}", config.dnac_url, task_id);
-    http::get_authenticated(&client, config, token, &url).await
+    http::get_authenticated(client, config, token, &url).await
 }

@@ -24,13 +24,10 @@ use serde::Deserialize;
 use tokio::runtime::Runtime;
 
 use super::common::{Series, TerminalSession, latest_token, render_chart};
-use super::drilldown::{DrillDown, ISSUE_LIMIT, Outcome, Reply, Request};
+use super::drilldown::{DrillDown, Outcome, Reply, Request};
 use super::sitetree::SiteTree;
 use crate::api::assurance::{
-    MAX_WINDOW_HOURS, TimeWindow, TrendPoint, format_bytes,
-    issues::{IssueQuery, IssueStatus, search_issues},
-    networkdevices::list_site_devices,
-    null_default, trends, value_as_f64,
+    MAX_WINDOW_HOURS, TimeWindow, TrendPoint, format_bytes, null_default, trends, value_as_f64,
 };
 use crate::api::authentication::auth::Token;
 use crate::api::sites::hierarchy::{self, SUMMARY_PAGE, SiteHealthSummary, SiteNode};
@@ -386,37 +383,11 @@ impl HealthApp {
             start_time: self.issues_since,
             end_time: crate::helpers::utils::current_timestamp(),
         };
-        let issue_query = |site: Option<String>, device: Option<String>| IssueQuery {
-            window: Some(window),
-            statuses: vec![IssueStatus::Active],
-            site_hierarchy_id: site.map(|id| format!("*{id}*")),
-            network_device_id: device,
-            limit: ISSUE_LIMIT,
-            ..Default::default()
-        };
         for request in requests {
-            match request {
-                Request::SiteIssues { panel, site_id } => {
-                    let query = issue_query(Some(site_id), None);
-                    loader.spawn(move |client, config, token| async move {
-                        let result = search_issues(&client, &config, &token, &query).await;
-                        Msg::Drill(panel, Reply::Issues(result.map_err(describe)))
-                    });
-                }
-                Request::DeviceIssues { panel, device_id } => {
-                    let query = issue_query(None, Some(device_id));
-                    loader.spawn(move |client, config, token| async move {
-                        let result = search_issues(&client, &config, &token, &query).await;
-                        Msg::Drill(panel, Reply::Issues(result.map_err(describe)))
-                    });
-                }
-                Request::SiteDevices { panel, site_id } => {
-                    loader.spawn(move |client, config, token| async move {
-                        let result = list_site_devices(&client, &config, &token, &site_id).await;
-                        Msg::Drill(panel, Reply::Devices(result.map_err(describe)))
-                    });
-                }
-            }
+            loader.spawn(move |client, config, token| async move {
+                let (panel, reply) = request.fetch(&client, &config, &token, window).await;
+                Msg::Drill(panel, reply)
+            });
         }
     }
 

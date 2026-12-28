@@ -122,3 +122,25 @@ pub async fn get_ap_config(config: &Config, token: &Token, mac_address: &str) ->
     let ap_config = resp.json::<ApConfig>().await?;
     Ok(ap_config)
 }
+
+/// Submit a reviewed Configure Access Points V2 request and return its task ID.
+pub async fn configure_access_points(
+    client: &reqwest::Client,
+    config: &Config,
+    token: &Token,
+    payload: &serde_json::Value,
+) -> Result<String> {
+    use crate::api::workflows::approvision::ApProvisionResponse;
+
+    let url = format!(
+        "{}/dna/intent/api/v2/wireless/accesspoint-configuration",
+        config.dnac_url
+    );
+    let result: ApProvisionResponse =
+        http::post_authenticated(client, config, token, &url, payload).await?;
+    result
+        .response
+        .and_then(|task| task.task_id)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow!("Configure Access Points did not return a task ID"))
+}

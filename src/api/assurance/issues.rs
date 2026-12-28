@@ -114,6 +114,25 @@ pub struct AssuranceIssue {
 }
 
 impl AssuranceIssue {
+    pub fn affected_device_id(&self) -> Option<&str> {
+        let network_device = self
+            .entity_type
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("network device"));
+        self.other
+            .get("networkDeviceId")
+            .and_then(serde_json::Value::as_str)
+            .into_iter()
+            .chain(self.additional_attributes.iter().filter_map(
+                |attr| match attr.key.as_deref()? {
+                    "deviceUuid" | "networkDeviceId" => attr.value.as_ref()?.as_str(),
+                    _ => None,
+                },
+            ))
+            .chain(self.entity_id.as_deref().filter(|_| network_device))
+            .find(|id| crate::helpers::resolver::is_uuid(id))
+    }
+
     pub fn title(&self) -> &str {
         self.summary
             .as_deref()

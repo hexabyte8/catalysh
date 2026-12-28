@@ -12,6 +12,7 @@ use tokio::net::TcpListener;
 pub struct Recorded {
     pub method: String,
     pub path: String,
+    pub headers: BTreeMap<String, String>,
     /// Query parameters in request order (keys may repeat).
     pub query: Vec<(String, String)>,
     pub body: serde_json::Value,
@@ -81,6 +82,12 @@ impl MockServer {
                     let request = Recorded {
                         method,
                         path: url.path().to_string(),
+                        headers: head
+                            .lines()
+                            .skip(1)
+                            .filter_map(|line| line.split_once(':'))
+                            .map(|(key, value)| (key.to_ascii_lowercase(), value.trim().into()))
+                            .collect(),
                         query: url.query_pairs().into_owned().collect(),
                         body: serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
                     };

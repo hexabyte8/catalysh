@@ -11,13 +11,18 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap},
 };
 
-use super::common::centered;
+use super::common::{centered, scroll_key};
 use crate::api::assurance::{
-    display_value, format_opt_ms,
-    issues::AssuranceIssue,
-    networkdevices::{AssuranceDevice, MAX_SITE_DEVICES},
+    TimeWindow, display_value, format_opt_ms,
+    issues::{AssuranceIssue, IssueQuery, IssueStatus, get_issue, search_issues},
+    networkdevices::{
+        AssuranceDevice, InterfaceStats, MAX_SITE_DEVICES, get_device_metrics, get_interface_stats,
+        list_site_devices,
+    },
     truncate,
 };
+use crate::{api::authentication::auth::Token, app::config::Config};
+use reqwest::Client;
 
 pub type Loaded<T> = std::result::Result<T, String>;
 
@@ -29,11 +34,94 @@ pub enum Request {
     SiteIssues { panel: u64, site_id: String },
     SiteDevices { panel: u64, site_id: String },
     DeviceIssues { panel: u64, device_id: String },
+    AllIssues { panel: u64 },
+    IssueDetail { panel: u64, issue_id: String },
+    DeviceDetail { panel: u64, device_id: String },
+    Triage { panel: u64, device_id: String },
 }
 
 pub enum Reply {
     Issues(Loaded<Vec<AssuranceIssue>>),
     Devices(Loaded<Vec<AssuranceDevice>>),
+    Issue(Loaded<Box<AssuranceIssue>>),
+    Device(Loaded<Box<AssuranceDevice>>),
+    Triage(Box<TriageData>),
+}
+
+pub struct TriageData {
+    device: Loaded<AssuranceDevice>,
+    interfaces: Loaded<Vec<InterfaceStats>>,
+}
+
+impl Request {
+    pub async fn fetch(
+        self,
+        client: &Client,
+        config: &Config,
+        token: &Token,
+        window: TimeWindow,
+    ) -> (u64, Reply) {
+        let error = |e| format!("{e:#}");
+        let issues = |site: Option<String>, device: Option<String>| async move {
+            let query = IssueQuery {
+                window: Some(window),
+                statuses: vec![IssueStatus::Active],
+                site_hierarchy_id: site.map(|id| format!("*{id}*")),
+                network_device_id: device,
+                limit: ISSUE_LIMIT,
+                ..Default::default()
+            };
+            Reply::Issues(
+                search_issues(client, config, token, &query)
+                    .await
+                    .map_err(error),
+            )
+        };
+        match self {
+            Self::SiteIssues { panel, site_id } => (panel, issues(Some(site_id), None).await),
+            Self::DeviceIssues { panel, device_id } => (panel, issues(None, Some(device_id)).await),
+            Self::AllIssues { panel } => (panel, issues(None, None).await),
+            Self::SiteDevices { panel, site_id } => (
+                panel,
+                Reply::Devices(
+                    list_site_devices(client, config, token, &site_id)
+                        .await
+                        .map_err(error),
+                ),
+            ),
+            Self::IssueDetail { panel, issue_id } => (
+                panel,
+                Reply::Issue(
+                    get_issue(client, config, token, &issue_id)
+                        .await
+                        .map(Box::new)
+                        .map_err(error),
+                ),
+            ),
+            Self::DeviceDetail { panel, device_id } => (
+                panel,
+                Reply::Device(
+                    get_device_metrics(client, config, token, &device_id)
+                        .await
+                        .map(Box::new)
+                        .map_err(error),
+                ),
+            ),
+            Self::Triage { panel, device_id } => {
+                let (device, interfaces) = tokio::join!(
+                    get_device_metrics(client, config, token, &device_id),
+                    get_interface_stats(client, config, token, &device_id)
+                );
+                (
+                    panel,
+                    Reply::Triage(Box::new(TriageData {
+                        device: device.map_err(error),
+                        interfaces: interfaces.map_err(error),
+                    })),
+                )
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -72,12 +160,30 @@ pub struct SitePanel {
 pub struct DevicePanel {
     id: u64,
     device: Box<AssuranceDevice>,
+    lookup: Option<String>,
+    detail_status: Option<Loaded<()>>,
     issues: Option<Loaded<Vec<AssuranceIssue>>>,
     rows: TableState,
 }
 
 pub struct IssuePanel {
+    id: u64,
     issue: Box<AssuranceIssue>,
+    detail: Option<Loaded<Box<AssuranceIssue>>>,
+    notice: Option<&'static str>,
+    scroll: u16,
+}
+
+pub struct IssueList {
+    id: u64,
+    issues: Option<Loaded<Vec<AssuranceIssue>>>,
+    rows: TableState,
+}
+
+pub struct TriagePanel {
+    id: u64,
+    device_id: String,
+    data: Option<Box<TriageData>>,
     scroll: u16,
 }
 
@@ -85,6 +191,8 @@ pub enum Panel {
     Site(SitePanel),
     Device(DevicePanel),
     Issue(IssuePanel),
+    Issues(IssueList),
+    Triage(TriagePanel),
 }
 
 impl Panel {
@@ -93,6 +201,8 @@ impl Panel {
             Panel::Site(p) => p.title.clone(),
             Panel::Device(p) => p.device.name.clone().unwrap_or_else(|| "Device".into()),
             Panel::Issue(p) => truncate(p.issue.title(), 40),
+            Panel::Issues(_) => "Active issues".into(),
+            Panel::Triage(p) => format!("Read-only triage: {}", p.device_id),
         }
     }
 }
@@ -125,6 +235,20 @@ fn move_row(state: &mut TableState, len: usize, delta: isize) {
 }
 
 impl DrillDown {
+    pub fn open_issues(&mut self) -> Vec<Request> {
+        self.stack.push(Panel::Issues(IssueList {
+            id: 0,
+            issues: None,
+            rows: TableState::default(),
+        }));
+        self.reload()
+    }
+
+    pub fn open_triage(&mut self, device_id: String) -> Vec<Request> {
+        self.stack.push(triage_panel(device_id));
+        self.reload()
+    }
+
     pub fn is_open(&self) -> bool {
         !self.stack.is_empty()
     }
@@ -188,19 +312,56 @@ impl DrillDown {
             }
             Some(Panel::Device(p)) => {
                 p.id = id;
-                match p.device.id.clone() {
+                match p.lookup.clone().or_else(|| p.device.id.clone()) {
                     Some(device_id) => {
                         p.issues = None;
-                        vec![Request::DeviceIssues {
+                        let mut requests = vec![Request::DeviceIssues {
                             panel: id,
-                            device_id,
-                        }]
+                            device_id: device_id.clone(),
+                        }];
+                        if p.lookup.is_some() {
+                            p.detail_status = None;
+                            requests.push(Request::DeviceDetail {
+                                panel: id,
+                                device_id,
+                            });
+                        }
+                        requests
                     }
                     None => {
                         p.issues = Some(Err("This device has no id.".into()));
                         Vec::new()
                     }
                 }
+            }
+            Some(Panel::Issue(p)) => {
+                p.id = id;
+                p.detail = None;
+                p.issue
+                    .issue_id
+                    .clone()
+                    .filter(|id| !id.is_empty())
+                    .map(|issue_id| {
+                        vec![Request::IssueDetail {
+                            panel: id,
+                            issue_id,
+                        }]
+                    })
+                    .unwrap_or_default()
+            }
+            Some(Panel::Issues(p)) => {
+                p.id = id;
+                p.issues = None;
+                vec![Request::AllIssues { panel: id }]
+            }
+            Some(Panel::Triage(p)) => {
+                p.id = id;
+                p.data = None;
+                p.scroll = 0;
+                vec![Request::Triage {
+                    panel: id,
+                    device_id: p.device_id.clone(),
+                }]
             }
             _ => Vec::new(),
         }
@@ -211,7 +372,9 @@ impl DrillDown {
         let Some(view) = self.stack.iter_mut().find(|v| match v {
             Panel::Site(p) => p.id == panel,
             Panel::Device(p) => p.id == panel,
-            Panel::Issue(_) => false,
+            Panel::Issue(p) => p.id == panel,
+            Panel::Issues(p) => p.id == panel,
+            Panel::Triage(p) => p.id == panel,
         }) else {
             return;
         };
@@ -228,6 +391,18 @@ impl DrillDown {
                 select_first(&mut p.rows, result.as_ref().map_or(0, Vec::len));
                 p.issues = Some(result);
             }
+            (Panel::Device(p), Reply::Device(result)) => {
+                p.detail_status = Some(result.map(|d| p.device = d));
+            }
+            (Panel::Issue(p), Reply::Issue(result)) => {
+                p.detail = Some(result);
+                p.notice = None;
+            }
+            (Panel::Issues(p), Reply::Issues(result)) => {
+                select_first(&mut p.rows, result.as_ref().map_or(0, Vec::len));
+                p.issues = Some(result);
+            }
+            (Panel::Triage(p), Reply::Triage(data)) => p.data = Some(data),
             _ => {}
         }
     }
@@ -265,6 +440,8 @@ impl DrillDown {
                                 Panel::Device(DevicePanel {
                                     id: 0,
                                     device: Box::new(d.clone()),
+                                    lookup: None,
+                                    detail_status: None,
                                     issues: None,
                                     rows: TableState::default(),
                                 })
@@ -283,17 +460,54 @@ impl DrillDown {
                     KeyCode::PageUp => move_row(&mut p.rows, len, -10),
                     KeyCode::PageDown => move_row(&mut p.rows, len, 10),
                     KeyCode::Enter => open = selected(&p.issues, &p.rows).map(issue_panel),
+                    KeyCode::Char('t') => {
+                        open = p
+                            .lookup
+                            .clone()
+                            .or_else(|| p.device.id.clone())
+                            .map(triage_panel);
+                    }
                     _ => return self.common_key(code),
                 }
             }
             Panel::Issue(p) => match code {
-                KeyCode::Up | KeyCode::Char('k') => p.scroll = p.scroll.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => p.scroll = p.scroll.saturating_add(1),
-                KeyCode::PageUp => p.scroll = p.scroll.saturating_sub(10),
-                KeyCode::PageDown => p.scroll = p.scroll.saturating_add(10),
-                KeyCode::Home => p.scroll = 0,
+                KeyCode::Char('d') => {
+                    if let Some(device_id) = p
+                        .detail
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .and_then(|i| i.affected_device_id())
+                        .or_else(|| p.issue.affected_device_id())
+                    {
+                        open = Some(linked_device(device_id));
+                    } else {
+                        p.notice = Some(
+                            "No device UUID in this issue; wait for details or check the affected entity.",
+                        );
+                        p.scroll = 0;
+                    }
+                }
+                code if scroll_key(&mut p.scroll, code) => {}
                 _ => return self.common_key(code),
             },
+            Panel::Issues(p) => {
+                let len = loaded_len(&p.issues);
+                match code {
+                    KeyCode::Up | KeyCode::Char('k') => move_row(&mut p.rows, len, -1),
+                    KeyCode::Down | KeyCode::Char('j') => move_row(&mut p.rows, len, 1),
+                    KeyCode::PageUp => move_row(&mut p.rows, len, -10),
+                    KeyCode::PageDown => move_row(&mut p.rows, len, 10),
+                    KeyCode::Home => move_row(&mut p.rows, len, isize::MIN),
+                    KeyCode::End => move_row(&mut p.rows, len, isize::MAX),
+                    KeyCode::Enter => open = selected(&p.issues, &p.rows).map(issue_panel),
+                    _ => return self.common_key(code),
+                }
+            }
+            Panel::Triage(p) => {
+                if !scroll_key(&mut p.scroll, code) {
+                    return self.common_key(code);
+                }
+            }
         }
         let Some(panel) = open else {
             return Outcome::Handled(Vec::new());
@@ -350,11 +564,22 @@ impl DrillDown {
             }
             Panel::Device(p) => {
                 render_device(frame, body, p);
-                "↑↓: select issue | Enter: issue details | r: reload | Esc: back | q: quit"
+                "↑↓: select | Enter: issue | t: triage | r: reload | Esc: back"
             }
             Panel::Issue(p) => {
                 render_issue(frame, body, p);
-                "↑↓/PgUp/PgDn: scroll | Esc: back | q: quit"
+                "↑↓/PgUp/PgDn: scroll | d: device | r: reload | Esc: back"
+            }
+            Panel::Issues(p) => {
+                match list_status(&p.issues, "No active issues in this time range.") {
+                    Some(status) => frame.render_widget(Paragraph::new(status), body),
+                    None => render_issue_table(frame, body, &p.issues, &mut p.rows),
+                }
+                "↑↓: select | Enter: issue details | r: reload | q: quit"
+            }
+            Panel::Triage(p) => {
+                render_triage(frame, body, p);
+                "↑↓/PgUp/PgDn: scroll | r: rerun triage | Esc: back | q: quit"
             }
         };
         frame.render_widget(
@@ -380,7 +605,33 @@ fn selected<'a, T>(data: &'a Option<Loaded<Vec<T>>>, state: &TableState) -> Opti
 
 fn issue_panel(issue: &AssuranceIssue) -> Panel {
     Panel::Issue(IssuePanel {
+        id: 0,
         issue: Box::new(issue.clone()),
+        detail: None,
+        notice: None,
+        scroll: 0,
+    })
+}
+
+fn linked_device(id: &str) -> Panel {
+    Panel::Device(DevicePanel {
+        id: 0,
+        device: Box::new(AssuranceDevice {
+            id: Some(id.into()),
+            ..Default::default()
+        }),
+        lookup: Some(id.into()),
+        detail_status: None,
+        issues: None,
+        rows: TableState::default(),
+    })
+}
+
+fn triage_panel(device_id: String) -> Panel {
+    Panel::Triage(TriagePanel {
+        id: 0,
+        device_id,
+        data: None,
         scroll: 0,
     })
 }
@@ -738,6 +989,13 @@ fn device_lines(d: &AssuranceDevice) -> Vec<Line<'static>> {
 
 fn render_device(frame: &mut Frame, area: Rect, p: &mut DevicePanel) {
     let mut lines = device_lines(&p.device);
+    if p.lookup.is_some() {
+        match &p.detail_status {
+            None => lines.insert(0, Line::raw("Loading device metrics...")),
+            Some(Err(e)) => lines.insert(0, Line::raw(format!("Device metrics unavailable: {e}"))),
+            Some(Ok(())) => {}
+        }
+    }
     let name = p.device.name.clone().unwrap_or_default();
     lines.push(Line::from(dim(format!(
         "  CLI: show device stats {name} · show device interface-stats {name}"
@@ -806,6 +1064,9 @@ fn issue_lines(issue: &AssuranceIssue) -> Vec<Line<'static>> {
     if let Some(t) = issue.device_type.as_deref().filter(|t| !t.is_empty()) {
         lines.push(field("Device type", t.to_string()));
     }
+    if let Some(id) = issue.affected_device_id() {
+        lines.push(field("Device UUID", id.to_string()));
+    }
     for attr in &issue.additional_attributes {
         if let Some(key) = attr.key.as_deref() {
             let value = display_value(attr.value.as_ref());
@@ -845,6 +1106,19 @@ fn issue_lines(issue: &AssuranceIssue) -> Vec<Line<'static>> {
             }
         }
     }
+    if !issue.other.is_empty() {
+        lines.extend([Line::raw(""), heading("Additional details")]);
+        for (key, value) in &issue.other {
+            if !value.is_null() {
+                lines.push(field(
+                    key,
+                    value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_string),
+                ));
+            }
+        }
+    }
     if let Some(id) = &issue.issue_id {
         lines.extend([
             Line::raw(""),
@@ -857,9 +1131,88 @@ fn issue_lines(issue: &AssuranceIssue) -> Vec<Line<'static>> {
 }
 
 fn render_issue(frame: &mut Frame, area: Rect, p: &mut IssuePanel) {
-    let lines = issue_lines(&p.issue);
-    // Stop scrolling once the last line is at the top.
-    p.scroll = p.scroll.min(lines.len().saturating_sub(1) as u16);
+    let issue = p
+        .detail
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .unwrap_or(&p.issue);
+    let mut lines = Vec::new();
+    if let Some(notice) = p.notice {
+        lines.push(Line::raw(notice));
+    }
+    match &p.detail {
+        Some(Err(e)) => lines.push(Line::raw(format!(
+            "Full details unavailable; showing list data: {e}"
+        ))),
+        None if p.issue.issue_id.as_deref().is_none_or(str::is_empty) => {
+            lines.push(Line::raw("No issue ID returned; showing list data."));
+        }
+        None => lines.push(Line::raw("Loading full issue details...")),
+        Some(Ok(_)) => {}
+    }
+    lines.extend(issue_lines(issue));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((p.scroll, 0)),
+        area,
+    );
+}
+
+fn render_triage(frame: &mut Frame, area: Rect, p: &TriagePanel) {
+    let Some(data) = &p.data else {
+        frame.render_widget(
+            Paragraph::new("Collecting the latest Assurance device and interface data..."),
+            area,
+        );
+        return;
+    };
+    let mut lines = match &data.device {
+        Ok(device) => device_lines(device),
+        Err(e) => vec![Line::raw(format!("Device metrics unavailable: {e}"))],
+    };
+    lines.extend([
+        Line::raw(""),
+        heading("Interface findings (latest Assurance sample)"),
+    ]);
+    match &data.interfaces {
+        Ok(interfaces) => {
+            let down = |i: &InterfaceStats| {
+                let up = |s: &str| s.eq_ignore_ascii_case("up");
+                i.admin_status.as_deref().is_some_and(up)
+                    && i.oper_status
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("down"))
+            };
+            let mut flagged: Vec<_> = interfaces
+                .iter()
+                .filter(|i| down(i) || i.problem_count() > 0.0 || i.peak_utilization() >= 80.0)
+                .collect();
+            flagged.sort_by(|a, b| {
+                down(b)
+                    .cmp(&down(a))
+                    .then_with(|| b.problem_count().total_cmp(&a.problem_count()))
+                    .then_with(|| b.peak_utilization().total_cmp(&a.peak_utilization()))
+            });
+            lines.push(Line::raw(if interfaces.is_empty() {
+                "No interface telemetry returned for this device.".into()
+            } else {
+                format!("{} interface(s) flagged out of {} returned: link down, errors/discards, or utilization >=80%.", flagged.len(), interfaces.len())
+            }));
+            for i in flagged {
+                lines.push(Line::raw(format!(
+                    "{} | admin/oper {}/{} | errors + discards {:.0} | peak utilization {:.1}% | {}",
+                    i.name.as_deref().or(i.id.as_deref()).unwrap_or("Unknown interface"),
+                    i.admin_status.as_deref().unwrap_or("?"),
+                    i.oper_status.as_deref().unwrap_or("?"),
+                    i.problem_count(),
+                    i.peak_utilization(),
+                    format_opt_ms(i.timestamp)
+                )));
+            }
+        }
+        Err(e) => lines.push(Line::raw(format!("Interface statistics unavailable: {e}"))),
+    }
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -871,9 +1224,114 @@ fn render_issue(frame: &mut Frame, area: Rect, p: &mut IssuePanel) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{MockServer, by_path};
+    use serde_json::json;
 
     fn issue(id: &str) -> AssuranceIssue {
         serde_json::from_value(serde_json::json!({"issueId": id, "name": id})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn loads_site_and_device_issue_details_and_traces_to_read_only_triage() {
+        const DEVICE: &str = "c30cd70d-6665-4985-b27c-0f2e3c00edd1";
+        const DEVICE_PATH: &str =
+            "/dna/data/api/v1/networkDevices/c30cd70d-6665-4985-b27c-0f2e3c00edd1";
+        let server = MockServer::start(|req| {
+            let response = match req.path.as_str() {
+                "/dna/data/api/v1/assuranceIssues" => json!([{"issueId":"issue-1","name":"High CPU"}]),
+                "/dna/data/api/v1/assuranceIssues/issue-1" => json!({
+                    "issueId":"issue-1", "summary":"CPU threshold exceeded", "entityType":"network device",
+                    "entityId": DEVICE, "suggestedActions":[{"message":"Review CPU history"}]
+                }),
+                "/dna/data/api/v1/networkDevices" => json!([{"id":DEVICE,"name":"switch-1"}]),
+                DEVICE_PATH => json!({"id":DEVICE,"name":"switch-1","metricsDetails":{"cpuUtilization":95}}),
+                "/dna/data/api/v1/interfaces" => json!([{
+                    "name":"Gi1/0/1", "adminStatus":"UP", "operStatus":"DOWN", "rxError":5
+                }]),
+                _ => return (404, "{}".into()),
+            };
+            (200, json!({"response":response}).to_string())
+        }).await;
+        let window = TimeWindow {
+            start_time: 1000,
+            end_time: 2000,
+        };
+        let mut drill = DrillDown::default();
+        async fn apply(
+            drill: &mut DrillDown,
+            server: &MockServer,
+            window: TimeWindow,
+            requests: Vec<Request>,
+        ) {
+            for request in requests {
+                let (panel, reply) = request
+                    .fetch(&server.client, &server.config, &server.token, window)
+                    .await;
+                drill.apply(panel, reply);
+            }
+        }
+        fn press(drill: &mut DrillDown, key: KeyCode) -> Vec<Request> {
+            let Outcome::Handled(requests) = drill.handle_key(key) else {
+                panic!("ignored {key:?}")
+            };
+            requests
+        }
+
+        let requests = drill.open_site("site".into(), Some("site-1".into()), "Floor 1".into());
+        apply(&mut drill, &server, window, requests).await;
+        press(&mut drill, KeyCode::Char('2'));
+        let requests = press(&mut drill, KeyCode::Enter);
+        apply(&mut drill, &server, window, requests).await;
+        assert!(matches!(drill.stack.last(), Some(Panel::Issue(p))
+            if p.detail.as_ref().and_then(|d| d.as_ref().ok()).unwrap().suggested_actions[0].message.as_deref() == Some("Review CPU history")));
+
+        let requests = press(&mut drill, KeyCode::Char('d'));
+        apply(&mut drill, &server, window, requests).await;
+        assert!(
+            matches!(drill.stack.last(), Some(Panel::Device(p)) if p.device.name.as_deref() == Some("switch-1"))
+        );
+        let requests = press(&mut drill, KeyCode::Enter);
+        apply(&mut drill, &server, window, requests).await;
+        press(&mut drill, KeyCode::Esc);
+        let requests = press(&mut drill, KeyCode::Char('t'));
+        apply(&mut drill, &server, window, requests).await;
+        assert!(matches!(drill.stack.last(), Some(Panel::Triage(p))
+            if p.data.as_ref().unwrap().interfaces.as_ref().unwrap()[0].rx_error == Some(5.0)));
+
+        let mut issues = DrillDown::default();
+        let requests = issues.open_issues();
+        apply(&mut issues, &server, window, requests).await;
+        assert!(
+            matches!(issues.stack.last(), Some(Panel::Issues(p)) if p.rows.selected() == Some(0))
+        );
+
+        let requests = by_path(&server.requests());
+        assert!(
+            requests
+                .values()
+                .flatten()
+                .all(|req| req.method == "GET" && req.headers["x-auth-token"] == "mock-token")
+        );
+        let issue_queries = &requests["/dna/data/api/v1/assuranceIssues"];
+        assert_eq!(issue_queries[0].param("siteHierarchyId"), Some("*site-1*"));
+        assert_eq!(issue_queries[1].param("networkDeviceId"), Some(DEVICE));
+        assert_eq!(issue_queries[2].param("networkDeviceId"), None);
+        assert_eq!(issue_queries[2].param("siteHierarchyId"), None);
+        for query in issue_queries {
+            assert_eq!(query.param("startTime"), Some("1000"));
+            assert_eq!(query.param("endTime"), Some("2000"));
+            assert_eq!(query.param("status"), Some("active"));
+        }
+        let details = &requests["/dna/data/api/v1/assuranceIssues/issue-1"];
+        assert_eq!(details.len(), 2);
+        assert!(details.iter().all(|req| req.query.is_empty()));
+        assert_eq!(
+            requests[DEVICE_PATH][0].params("view"),
+            ["configuration", "metrics"]
+        );
+        let interfaces = &requests["/dna/data/api/v1/interfaces"][0];
+        assert_eq!(interfaces.param("networkDeviceId"), Some(DEVICE));
+        assert_eq!(interfaces.params("view"), ["configuration", "statistics"]);
     }
 
     #[test]
@@ -888,7 +1346,7 @@ mod tests {
                     assert_eq!(site_id, "site-1");
                     *panel
                 }
-                Request::DeviceIssues { .. } => panic!("unexpected device request"),
+                _ => panic!("unexpected request"),
             })
             .collect();
         assert_eq!(ids.len(), 2);

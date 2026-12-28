@@ -6,6 +6,7 @@ use std::io::{self, IsTerminal, Stdout, stdout};
 use anyhow::{Result, ensure};
 use crossterm::{
     cursor::Show,
+    event::KeyCode,
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -25,6 +26,18 @@ use crate::api::authentication::auth;
 /// The newest valid token: a refresh may run long after the dashboard started.
 pub fn latest_token(initial: &auth::Token) -> auth::Token {
     auth::cached_token().unwrap_or_else(|| initial.clone())
+}
+
+pub fn scroll_key(scroll: &mut u16, code: KeyCode) -> bool {
+    *scroll = match code {
+        KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+        KeyCode::Down | KeyCode::Char('j') => scroll.saturating_add(1),
+        KeyCode::PageUp => scroll.saturating_sub(10),
+        KeyCode::PageDown => scroll.saturating_add(10),
+        KeyCode::Home => 0,
+        _ => return false,
+    };
+    true
 }
 
 /// Puts the terminal into raw/alternate-screen mode and always restores it on

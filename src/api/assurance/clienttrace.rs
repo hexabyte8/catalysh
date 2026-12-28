@@ -369,6 +369,17 @@ mod tests {
 
     #[tokio::test]
     async fn keeps_other_sections_when_one_api_fails_and_reports_findings() {
+        use crate::commands::{Cli, Commands, tui::TuiCommands};
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from(["catalysh", "tui", "client", "aabb.ccdd.eeff"]).unwrap();
+        let Commands::Tui {
+            subcommand: TuiCommands::Client { hours, .. },
+        } = cli.command
+        else {
+            panic!("expected client TUI");
+        };
+        let window = TimeWindow::last_hours(hours);
         let server = MockServer::start(|req| match req.path.as_str() {
             "/dna/data/api/v1/clients/AA:BB:CC:DD:EE:FF" => (
                 200,
@@ -416,10 +427,7 @@ mod tests {
             &server.config,
             &server.token,
             "aabb.ccdd.eeff",
-            TimeWindow {
-                start_time: 0,
-                end_time: 3_600_000,
-            },
+            window,
             10,
         )
         .await
@@ -458,6 +466,19 @@ mod tests {
         let requests = by_path(&server.requests());
         let issue_query = &requests["/dna/data/api/v1/assuranceIssues"][0];
         assert_eq!(issue_query.param("macAddress"), Some("AA:BB:CC:DD:EE:FF"));
+        for req in [
+            issue_query,
+            &requests["/dna/data/api/v1/assuranceEvents"][0],
+        ] {
+            let millis = |key| req.param(key).unwrap().parse::<u64>().unwrap();
+            assert_eq!(millis("endTime") - millis("startTime"), 604_800_000);
+        }
+        let trend = &requests["/dna/data/api/v1/clients/AA:BB:CC:DD:EE:FF/trendAnalytics"][0];
+        assert_eq!(
+            trend.body["endTime"].as_u64().unwrap() - trend.body["startTime"].as_u64().unwrap(),
+            604_800_000
+        );
+        assert_eq!(trend.body["trendInterval"], "1HR");
         // A wireless client has no switch port to inspect.
         assert!(!requests.contains_key("/dna/data/api/v1/interfaces"));
     }
