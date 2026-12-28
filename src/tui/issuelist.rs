@@ -89,6 +89,8 @@ impl IssueCache {
 pub struct Fetcher {
     pub live: LiveViews,
     pub cache: IssueCache,
+    pub devices: super::devicelist::Cached<super::devicelist::Inventory>,
+    pub sites: super::devicelist::Cached<Vec<crate::api::sites::hierarchy::SiteNode>>,
     /// Delivers partial results (pages of issues) while a request is still running.
     pub notify: Arc<dyn Fn(u64, Reply) + Send + Sync>,
 }

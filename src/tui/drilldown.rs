@@ -11,13 +11,15 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, TableState, Tabs, Wrap},
 };
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use super::apconfig::{self, ApAction, ApPanel, ApResult, ApTarget};
 use super::assign::{self, AssignAction, AssignPanel, Batch};
 use super::common::{centered, scroll_key};
 use super::devicelist::{
-    AssignTarget, Inventory, InventoryPanel, Show, device_matches, load_inventory, render_devices,
+    AssignTarget, Cached, INVENTORY_TTL, Inventory, InventoryPanel, Show, device_matches,
+    load_inventory, render_devices,
 };
 use super::issuedetail::{self, IssueSort};
 use super::issuelist::{Fetcher, IssueCache, IssueSlot, LiveViews};
@@ -91,6 +93,8 @@ pub enum Request {
     },
     Inventory {
         panel: u64,
+        /// Skip the cache (the user asked to reload).
+        fresh: bool,
     },
     Sites {
         panel: u64,
@@ -116,7 +120,10 @@ pub enum Reply {
     ApResult(Box<ApResult>),
     TriageTarget(Loaded<Target>),
     Output(Loaded<Vec<CommandOutput>>),
-    Inventory(Loaded<Box<Inventory>>),
+    /// The device list, and when it was loaded if it came from the cache.
+    Inventory(Loaded<Box<Inventory>>, Option<Instant>),
+    /// More devices for a list that is still loading, and the total if known.
+    InventoryPage(Vec<AssuranceDevice>, Option<usize>),
     Sites(Loaded<Vec<SiteNode>>),
     Assigned(Vec<Batch>),
     /// Latest status of a task the view is waiting for.
@@ -263,19 +270,36 @@ impl Request {
                     .map_err(error),
                 ),
             ),
-            Self::Inventory { panel } => (
-                panel,
-                Reply::Inventory(
-                    load_inventory(client, config, token)
-                        .await
-                        .map(Box::new)
-                        .map_err(error),
-                ),
-            ),
-            Self::Sites { panel } => (
-                panel,
-                Reply::Sites(get_site_nodes(client, config, token).await.map_err(error)),
-            ),
+            Self::Inventory { panel, fresh } => {
+                if !fresh && let Some((at, inv)) = ctx.devices.get(INVENTORY_TTL) {
+                    return (panel, Reply::Inventory(Ok(Box::new(inv)), Some(at)));
+                }
+                let result = load_inventory(client, config, token, |page, total| {
+                    if !ctx.live.contains(panel) {
+                        return false;
+                    }
+                    (ctx.notify)(panel, Reply::InventoryPage(page.to_vec(), total));
+                    true
+                })
+                .await;
+                if let Ok(inv) = &result {
+                    ctx.devices.put(inv.clone());
+                }
+                (
+                    panel,
+                    Reply::Inventory(result.map(Box::new).map_err(error), None),
+                )
+            }
+            Self::Sites { panel } => {
+                if let Some((_, sites)) = ctx.sites.get(INVENTORY_TTL) {
+                    return (panel, Reply::Sites(Ok(sites)));
+                }
+                let result = get_site_nodes(client, config, token).await;
+                if let Ok(sites) = &result {
+                    ctx.sites.put(sites.clone());
+                }
+                (panel, Reply::Sites(result.map_err(error)))
+            }
             Self::Assign {
                 panel,
                 device_ids,
@@ -486,6 +510,9 @@ pub struct DrillDown {
     /// Views on screen, so background loads for closed views stop.
     live: LiveViews,
     cache: IssueCache,
+    /// Device and site lists, so reopening or going back is instant.
+    devices: Cached<Inventory>,
+    sites: Cached<Vec<SiteNode>>,
     /// Time range of the issue lists, shown in the title.
     pub range_label: String,
 }
@@ -522,6 +549,8 @@ impl DrillDown {
         Fetcher {
             live: self.live.clone(),
             cache: self.cache.clone(),
+            devices: self.devices.clone(),
+            sites: self.sites.clone(),
             notify: std::sync::Arc::new(notify),
         }
     }
@@ -706,8 +735,8 @@ impl DrillDown {
             }
             Some(Panel::Inventory(p)) => {
                 p.id = id;
-                p.data = None;
-                vec![Request::Inventory { panel: id }]
+                p.start();
+                vec![Request::Inventory { panel: id, fresh }]
             }
             Some(Panel::Assign(p)) => {
                 p.id = id;
@@ -763,7 +792,8 @@ impl DrillDown {
             (Panel::ApConfig(p), Reply::ApResult(result)) => {
                 p.stage = apconfig::Stage::Done(*result);
             }
-            (Panel::Inventory(p), Reply::Inventory(result)) => p.set(result.map(|i| *i)),
+            (Panel::Inventory(p), Reply::Inventory(result, at)) => p.set(result.map(|i| *i), at),
+            (Panel::Inventory(p), Reply::InventoryPage(devices, total)) => p.page(devices, total),
             (Panel::Assign(p), Reply::Sites(sites)) => p.set_sites(sites),
             (Panel::ApConfig(p), Reply::TaskProgress(id, progress)) => {
                 if let apconfig::Stage::Submitting(waiting) = &mut p.stage {
@@ -1044,12 +1074,35 @@ impl DrillDown {
     fn pop(&mut self) -> Outcome {
         let popped = self.stack.pop();
         self.sync_live();
-        // The view below shows sites, so refresh it after an assignment.
         if let Some(Panel::Assign(p)) = popped
-            && matches!(p.stage, assign::Stage::Done(_))
-            && self.is_open()
+            && let assign::Stage::Done(batches) = &p.stage
         {
-            return Outcome::Handled(self.reload());
+            // Show assigned devices under their new site without reloading the device
+            // list, here and in the cache.
+            let ids: HashSet<String> = batches
+                .iter()
+                .filter(|b| b.succeeded())
+                .flat_map(|b| b.ids.iter().cloned())
+                .collect();
+            let site = p.chosen.as_ref().and_then(|s| s.name_hierarchy.clone());
+            if let Some(site) = site.filter(|_| !ids.is_empty()) {
+                self.devices.update(|inv| inv.apply_assignment(&ids, &site));
+                for panel in &mut self.stack {
+                    match panel {
+                        Panel::Inventory(list) => list.apply_assignment(&ids, &site),
+                        Panel::Device(d)
+                            if d.device.id.as_ref().is_some_and(|i| ids.contains(i)) =>
+                        {
+                            d.device.site_hierarchy = Some(site.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // A site's device list is one quick request; reload it to show the move.
+            if matches!(self.stack.last(), Some(Panel::Site(_))) {
+                return Outcome::Handled(self.reload());
+            }
         }
         Outcome::Handled(Vec::new())
     }
@@ -1795,6 +1848,7 @@ mod tests {
         let server = MockServer::start(|req| {
             let wrap = |v: Value| (200, json!({"response": v}).to_string());
             match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/dna/data/api/v1/networkDevices/count") => wrap(json!({"count": 2})),
                 ("GET", "/dna/data/api/v1/networkDevices") => wrap(json!([
                     {"id":"sw1","name":"W01-SW1","deviceFamily":"Switches and Hubs",
                      "siteHierarchy":"Global/Nashville/W01"},
@@ -1871,9 +1925,43 @@ mod tests {
         let requests = press(&mut drill, KeyCode::F(8));
         apply(&mut drill, &server, WINDOW, requests).await;
         assert!(render_all_sizes(&mut drill).contains("Assigned 2 device(s)"));
-        // Going back reloads the list.
-        let requests = press(&mut drill, KeyCode::Esc);
-        assert!(matches!(requests.as_slice(), [Request::Inventory { .. }]));
+        // Going back shows the move at once, without reloading the list.
+        assert!(press(&mut drill, KeyCode::Esc).is_empty());
+        let screen = render_all_sizes(&mut drill);
+        assert!(
+            !screen.contains("W01-AP7") && !screen.contains("W02-AP1"),
+            "{screen}"
+        );
+        press(&mut drill, KeyCode::Char('u'));
+        press(&mut drill, KeyCode::Char('u'));
+        let screen = render_all_sizes(&mut drill);
+        assert!(
+            screen.contains("W01-AP7") && screen.contains("W01/Floor 2"),
+            "{screen}"
+        );
+
+        // Reopening uses the cached list (with the assignment); `r` loads it again.
+        let listed = |server: &MockServer| {
+            server
+                .requests()
+                .iter()
+                .filter(|r| r.path == "/dna/data/api/v1/networkDevices")
+                .count()
+        };
+        press(&mut drill, KeyCode::Esc);
+        assert!(!drill.is_open());
+        let requests = drill.open_inventory(true);
+        apply(&mut drill, &server, WINDOW, requests).await;
+        assert_eq!(listed(&server), 1);
+        let screen = render_all_sizes(&mut drill);
+        assert!(screen.contains("Loaded 0 min ago"), "{screen}");
+        assert!(!screen.contains("W01-AP7"), "{screen}");
+        let requests = press(&mut drill, KeyCode::Char('r'));
+        apply(&mut drill, &server, WINDOW, requests).await;
+        assert_eq!(listed(&server), 2);
+        // The site list for assigning is cached too.
+        let sites = by_path(&server.requests())["/dna/intent/api/v1/sites"].len();
+        assert_eq!(sites, 1);
 
         let requests = by_path(&server.requests());
         let assign = &requests["/dna/intent/api/v1/networkDevices/assignToSite/apply"][0];

@@ -28,6 +28,7 @@ use crate::app::config::Config;
 /// Outcome of one assign request (at most [`MAX_ASSIGN`] devices).
 pub struct Batch {
     pub devices: usize,
+    pub ids: Vec<String>,
     pub result: Loaded<Task>,
 }
 
@@ -52,6 +53,15 @@ pub struct AssignPanel {
     pub query: String,
     pub list: ListState,
     pub stage: Stage,
+    /// Site the devices were sent to.
+    pub chosen: Option<SiteNode>,
+}
+
+impl Batch {
+    /// The task finished without an error.
+    pub fn succeeded(&self) -> bool {
+        matches!(&self.result, Ok(t) if t.is_error != Some(true) && t.end_time.is_some_and(|e| e > 0))
+    }
 }
 
 /// Assign in batches of [`MAX_ASSIGN`] and follow each task, polling every `poll` for up
@@ -79,6 +89,7 @@ pub async fn assign(
         };
         batches.push(Batch {
             devices: chunk.len(),
+            ids: chunk.to_vec(),
             result: result.map_err(|e| format!("{e:#}")),
         });
     }
@@ -94,6 +105,7 @@ impl AssignPanel {
             query: String::new(),
             list: ListState::default(),
             stage: Stage::Pick,
+            chosen: None,
         }
     }
 
@@ -191,6 +203,7 @@ impl AssignPanel {
                     let Some(site_id) = site.id.clone() else {
                         return AssignAction::Handled;
                     };
+                    self.chosen = Some(site.clone());
                     self.stage = Stage::Submitting(Waiting::new());
                     return AssignAction::Submit { site_id };
                 }
@@ -212,7 +225,7 @@ impl AssignPanel {
             Stage::Pick => "type to filter sites | ↑↓: select | Enter: choose | Esc: back",
             Stage::Confirm(_) => "F8: assign | Esc: choose another site",
             Stage::Submitting(_) => "Waiting for Catalyst Center…",
-            Stage::Done(_) => "Esc: back (the list reloads)",
+            Stage::Done(_) => "Esc: back",
         }
     }
 
