@@ -16,7 +16,7 @@ pub enum EventCommands {
 
 #[derive(Debug, Args)]
 pub struct EventListArgs {
-    /// Client MAC or IPv4 address
+    /// Client MAC, IPv4 address or network username
     #[arg(long, conflicts_with_all = ["device", "family"])]
     pub client: Option<String>,
     /// Network device or access point (hostname, IP, MAC, or serial)

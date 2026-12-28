@@ -131,6 +131,8 @@ pub struct ClientListItem {
     pub client_type: Option<String>,
     pub name: Option<String>,
     pub user_id: Option<String>,
+    /// Network (802.1X/AAA) username of whoever is using the device.
+    pub username: Option<String>,
     pub ipv4_address: Option<String>,
     pub ipv6_addresses: Option<Vec<String>>,
     pub sub_type: Option<String>,

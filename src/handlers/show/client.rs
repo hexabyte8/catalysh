@@ -1,6 +1,10 @@
 // src/handlers/show/client.rs
 
-use crate::api::assurance::{TimeWindow, clients::resolve_client_mac, trends};
+use crate::api::assurance::{
+    TimeWindow,
+    clients::{find_user_devices, is_username, resolve_client_mac},
+    trends,
+};
 use crate::api::clients::{
     clientcount::{CountQuery, get_client_count, get_count_breakdown},
     clientlist, clientproximity, getclientdetail, getclientenrichment,
@@ -15,11 +19,19 @@ pub fn handle_client_command(subcommand: ClientCommands) {
     command_utils::execute_with_context(|ctx| async move {
         match subcommand {
             ClientCommands::Detail { selector } => {
-                let mac_address =
+                let mac_address = if is_username(&selector)
+                    && resolver::resolve_device(&ctx.config, &ctx.token, &selector)
+                        .await
+                        .is_err()
+                {
+                    let http_client = http::build_client(&ctx.config)?;
+                    resolve_client_mac(&http_client, &ctx.config, &ctx.token, &selector).await?
+                } else {
                     match resolver::resolve_device(&ctx.config, &ctx.token, &selector).await {
                         Ok(device) => device.mac_address.unwrap_or(selector.clone()),
                         Err(_) => selector.clone(),
-                    };
+                    }
+                };
 
                 match getclientdetail::get_client_detail(
                     &ctx.config,
@@ -125,6 +137,30 @@ pub fn handle_client_command(subcommand: ClientCommands) {
                             count.count,
                         )]);
                     }
+                }
+            }
+            ClientCommands::User {
+                username,
+                exact,
+                hours,
+                limit,
+            } => {
+                let http_client = http::build_client(&ctx.config)?;
+                let devices = find_user_devices(
+                    &http_client,
+                    &ctx.config,
+                    &ctx.token,
+                    &username,
+                    exact,
+                    TimeWindow::last_hours(hours),
+                    limit,
+                )
+                .await
+                .context("Failed to search clients by username")?;
+                if output::is_json() {
+                    output::print_json(&devices.clients);
+                } else {
+                    assurance_print::print_user_devices(&username, hours, &devices);
                 }
             }
             ClientCommands::Trend { client, hours } => {

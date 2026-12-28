@@ -132,6 +132,8 @@ pub struct IssueQuery {
     pub mac_address: Option<String>,
     pub network_device_id: Option<String>,
     pub site_id: Option<String>,
+    /// Site id hierarchy filter; `*` wildcards are allowed (`*<siteId>*` covers child sites).
+    pub site_hierarchy_id: Option<String>,
     pub limit: usize,
 }
 
@@ -161,6 +163,9 @@ impl IssueQuery {
         }
         if let Some(id) = &self.site_id {
             params.push(("siteId", id.clone()));
+        }
+        if let Some(id) = &self.site_hierarchy_id {
+            params.push(("siteHierarchyId", id.clone()));
         }
         params
     }

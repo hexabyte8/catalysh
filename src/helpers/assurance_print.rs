@@ -2,7 +2,9 @@
 // Table output for Assurance events, issues, trends and statistics.
 
 use crate::api::assurance::{
-    TrendPoint, display_value,
+    TrendPoint,
+    clients::UserDevices,
+    display_value,
     events::{AssuranceEvent, severity_label},
     format_bytes, format_number, format_opt_ms,
     issues::AssuranceIssue,
@@ -266,6 +268,92 @@ pub fn print_suggested_actions(issue: &AssuranceIssue) {
             }
         }
     }
+}
+
+/// "Client 360" for a network user: one row per device they were seen on.
+pub fn print_user_devices(username: &str, hours: u32, devices: &UserDevices) {
+    if devices.clients.is_empty() {
+        println!("No clients found for username '{username}' in the last {hours}h.");
+        return;
+    }
+    let mut table = Table::new();
+    table.add_row(row![
+        "Username",
+        "MAC",
+        "IP",
+        "Device",
+        "Type",
+        "Status",
+        "Health",
+        "Connected to",
+        "SSID / VLAN",
+        "Site",
+        "Last seen"
+    ]);
+    for c in &devices.clients {
+        let device = [c.name.as_deref(), c.os_type.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let connected = c.connected_network_device.as_ref();
+        let attached = match (
+            connected.and_then(|d| d.connected_network_device_name.as_deref()),
+            connected.and_then(|d| d.interface_name.as_deref()),
+        ) {
+            (Some(name), Some(port)) if !port.is_empty() => format!("{name} {port}"),
+            (Some(name), _) => name.to_string(),
+            _ => opt(c.connected_network_device_name.as_deref()).to_string(),
+        };
+        let conn = c.connection.as_ref();
+        let ssid_vlan = match (
+            conn.and_then(|x| x.ssid.as_deref()),
+            conn.and_then(|x| x.vlan_id.as_deref()),
+        ) {
+            (Some(ssid), Some(vlan)) => format!("{ssid} / {vlan}"),
+            (Some(ssid), None) => ssid.to_string(),
+            (None, Some(vlan)) => format!("VLAN {vlan}"),
+            (None, None) => "N/A".to_string(),
+        };
+        let health = c
+            .health
+            .as_ref()
+            .and_then(|h| h.overall_score)
+            .map_or("N/A".to_string(), |s| format!("{s}/10"));
+        table.add_row(row![
+            opt(c.username.as_deref()),
+            opt(c.mac_address.as_deref()),
+            opt(c.ipv4_address.as_deref()),
+            if device.is_empty() { "N/A" } else { &device },
+            opt(c.client_type.as_deref()),
+            opt(c.connection_status.as_deref()),
+            health,
+            attached,
+            ssid_vlan,
+            truncate(opt(c.site_hierarchy.as_deref()), 40),
+            format_opt_ms(c.last_updated_time),
+        ]);
+    }
+    table.printstd();
+    if let Some(total) = devices.total
+        && total as usize > devices.clients.len()
+    {
+        println!(
+            "Showing {} of {total} matching clients; use --limit or a fuller username.",
+            devices.clients.len()
+        );
+    }
+    let names = devices.usernames();
+    if names.len() > 1 {
+        println!(
+            "Matched {} usernames; add --exact to match one exactly.",
+            names.len()
+        );
+    }
+    println!(
+        "Next: `trace client <mac>` for a full report, or `tui client {username}` to watch live."
+    );
 }
 
 pub fn print_client_trend(points: &[TrendPoint]) {

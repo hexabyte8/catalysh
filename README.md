@@ -158,11 +158,14 @@ catalysh> -o json show site list
 | `show client list --limit <n> --offset <n>` | Page through results (limit 1–500, one-based offset) |
 | `show client count [--minutes <n>] [--site-id <id>] [--ssid <ssid>] [--client-type wired\|wireless]` | Count matching Assurance client records without fetching the full list (default: last 60 minutes) |
 | `show client count --by-type` | Report separate total, wired, and wireless counts; accepts the same time, site, and SSID filters |
-| `show client detail <mac>` | Full client detail by MAC address |
-| `show client trend <mac\|ip> [--hours <n>]` | Client health, RSSI, SNR, data rate, usage, and connected AP/switch over time (default: 24 hours) |
+| `show client detail <mac\|username>` | Full client detail by MAC address or network username |
+| `show client user <username> [--exact] [--hours <n>] [--limit <n>]` | Client 360 by network username: every device the user was seen on with status, health, connected AP/switch, SSID/VLAN, site, and last seen (defaults: partial match, last 24 hours, 100 devices) |
+| `show client trend <mac\|ip\|username> [--hours <n>]` | Client health, RSSI, SNR, data rate, usage, and connected AP/switch over time (default: 24 hours) |
 | `show client enrichment network_user_id <user>` | Enrichment by network user ID |
 | `show client enrichment mac_address <mac>` | Enrichment by MAC address |
 | `show client proximity <username> [--days <n>]` | APs/locations a user has connected from (default: 14 days) |
+
+Commands that accept a client also accept a network username (anything that is not a MAC or IPv4 address). The lookup searches clients seen in the last 24 hours with the Assurance client query API, matching partial names (so `jdoe` finds `CORP\jdoe` and `jdoe@corp.com`). It picks the exact match if there is one, preferring connected and most recently seen devices. If several different users match, it asks for a more specific name. Use `show client user <username>` to see every device the user is on.
 
 ### show site
 
@@ -204,8 +207,8 @@ These commands change issue state in Catalyst Center. They list the issues first
 
 | Subcommand | Description |
 |---|---|
-| `trace client <mac\|ip> [--hours <n>] [--events <n>]` | Collect a client troubleshooting report in one command: client state, automated findings, the connected AP or switch (and switch port counters for wired clients), active issues with suggested actions, recent events, and a signal/health summary (defaults: 4 hours, 20 events) |
-| `trace client <mac\|ip> --dest <ip> [--dest-port <n>] [--protocol tcp\|udp]` | Also run a path trace from the client to a destination |
+| `trace client <mac\|ip\|username> [--hours <n>] [--events <n>]` | Collect a client troubleshooting report in one command: client state, automated findings, the connected AP or switch (and switch port counters for wired clients), active issues with suggested actions, recent events, and a signal/health summary (defaults: 4 hours, 20 events) |
+| `trace client <mac\|ip\|username> --dest <ip> [--dest-port <n>] [--protocol tcp\|udp]` | Also run a path trace from the client to a destination |
 
 Each section is collected independently, so one failed API call does not stop the rest of the report. Use `-o json` to save the full report for a ticket.
 
@@ -242,11 +245,11 @@ catalysh show issue search --priority p1,p2 --status active
 
 | Subcommand | Description |
 |---|---|
-| `tui health` | View client and site health, plus charts of devices by health and issues by priority for the selected time range |
+| `tui health` | View client health (good/fair/poor/idle counts for all, wired, and wireless clients), the full site hierarchy (areas, buildings, and floors) with network and client health and active issues per site, and charts of devices by health and issues by priority |
 | `tui connections [--minutes <n>] [--site-id <id>] [--ssid <ssid>]` | View client counts by connection type (default: last 60 minutes) |
-| `tui client <mac\|ip> [--hours <n>] [--refresh <secs>]` | Live client troubleshooting view: status, findings, events, issues, and health and signal (or wired usage) charts (defaults: 4 hours, refresh every 60 seconds) |
+| `tui client <mac\|ip\|username> [--hours <n>] [--refresh <secs>]` | Live client troubleshooting view: status, findings, events, issues, and health and signal (or wired usage) charts (defaults: 4 hours, refresh every 60 seconds). Given a username, it shows all of that user's devices; `Tab`/`Shift-Tab` switch between them |
 
-Press `r` to refresh a dashboard or `q` to exit. In `tui client`, use the arrow keys or `j`/`k` to select an event and `Enter` to show its details. `show client count` and `tui connections` use the [Catalyst Center 2.3.7.7 Assurance client count API](https://developer.cisco.com/docs/catalyst-center/2-3-7-7/retrieves-the-total-count-of-clients-by-applying-basic-filtering/). The counts are clients seen during the selected time window, not live sessions. Catalyst Center returns the total separately; it is not computed by adding the wired and wireless counts.
+Press `r` to refresh a dashboard or `q` to exit. In `tui health`, press `Space` (or `→`/`←`) to expand or collapse a site, and `Enter` to open it. The site view has three tabs (`Tab`/`←`/`→` or `1`–`3`): **Health** (device health by role with healthy/total counts, wired and wireless client health, data usage, and P1–P4 issue counts), **Issues** (active issues at the site and every site below it), and **Devices** (network devices at the site and its buildings and floors, least healthy first). Select an issue and press `Enter` for its full details, affected entity, and suggested actions. Select a device and press `Enter` for its health metrics (CPU, memory, link errors, discards, radio scores) and its own active issues, which you can open in turn. `Esc` goes back one level. Issues use the selected time range; each list shows up to 100 issues or 500 devices. Health shown is the latest available; the time range tabs (3h by default, `Tab` to switch) set the trend charts and the window for site issue counts. Site health loads on demand for the sites on screen. The site tree and per-site health use the `sites` and `siteHealthSummaries` APIs, which need Catalyst Center 2.3.7.6 or later. In `tui client`, use the arrow keys or `j`/`k` to select an event and `Enter` to show its details. `show client count` and `tui connections` use the [Catalyst Center 2.3.7.7 Assurance client count API](https://developer.cisco.com/docs/catalyst-center/2-3-7-7/retrieves-the-total-count-of-clients-by-applying-basic-filtering/). The counts are clients seen during the selected time window, not live sessions. Catalyst Center returns the total separately; it is not computed by adding the wired and wireless counts.
 
 ```bash
 catalysh -o json show client count --by-type --minutes 30
