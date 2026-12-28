@@ -70,9 +70,23 @@ pub enum ClientCommands {
         #[arg(long, conflicts_with = "client_type")]
         by_type: bool,
     },
+    /// Client 360 by network username: every device the user is on, with health
+    User {
+        /// Network username; partial names match unless --exact (e.g. jdoe finds CORP\\jdoe)
+        username: String,
+        /// Match the username exactly instead of as a partial name
+        #[arg(long)]
+        exact: bool,
+        /// Hours of history to search (1-168)
+        #[arg(long, default_value_t = 24, value_parser = hours_arg)]
+        hours: u32,
+        /// Maximum devices to list
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: u32,
+    },
     /// Show RSSI, SNR, health and usage over time for one client
     Trend {
-        /// Client MAC or IPv4 address
+        /// Client MAC, IPv4 address or network username
         client: String,
         /// Hours of history (1-168)
         #[arg(long, default_value_t = 24, value_parser = hours_arg)]

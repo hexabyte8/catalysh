@@ -12,7 +12,7 @@ use crossterm::{
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
-    layout::Rect,
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Style},
     symbols,
     text::Span,
@@ -152,4 +152,24 @@ pub fn render_chart(
                 ]),
         );
     frame.render_widget(chart, area);
+}
+
+/// A rectangle of the given percentage size centred in `area`, for popups.
+pub fn centered(area: Rect, width_pct: u16, height_pct: u16) -> Rect {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - height_pct) / 2),
+            Constraint::Percentage(height_pct),
+            Constraint::Min(0),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - width_pct) / 2),
+            Constraint::Percentage(width_pct),
+            Constraint::Min(0),
+        ])
+        .split(vertical[1])[1]
 }

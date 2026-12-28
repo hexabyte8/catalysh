@@ -59,12 +59,14 @@ impl EventFamily {
 
     pub const CLIENTS: [Self; 2] = [Self::WiredClient, Self::WirelessClient];
 
-    /// Families can only be combined within the same group.
+    /// Families that one request can combine. Only network device families can be
+    /// combined; Catalyst Center rejects wired and wireless clients together (error 2600).
     fn group(self) -> u8 {
         match self {
-            Self::WiredClient | Self::WirelessClient => 0,
-            Self::Ap => 1,
-            _ => 2,
+            Self::WiredClient => 0,
+            Self::WirelessClient => 1,
+            Self::Ap => 2,
+            _ => 3,
         }
     }
 }
@@ -236,8 +238,8 @@ impl EventQuery {
     }
 }
 
-/// Fetch up to `query.limit` events, newest first, paging through the API's
-/// 20-record limit.
+/// Fetch up to `query.limit` events, newest first. Families that cannot share a
+/// request (such as wired and wireless clients) are fetched separately and merged.
 pub async fn query_events(
     client: &Client,
     config: &Config,
@@ -245,11 +247,34 @@ pub async fn query_events(
     query: &EventQuery,
 ) -> Result<Vec<AssuranceEvent>> {
     ensure!(!query.families.is_empty(), "No event family selected");
-    let group = query.families[0].group();
-    ensure!(
-        query.families.iter().all(|f| f.group() == group),
-        "Catalyst Center cannot query client, access point and other network device events together"
-    );
+    let mut groups: Vec<Vec<EventFamily>> = Vec::new();
+    for &family in &query.families {
+        match groups.iter_mut().find(|g| g[0].group() == family.group()) {
+            Some(group) if !group.contains(&family) => group.push(family),
+            Some(_) => {}
+            None => groups.push(vec![family]),
+        }
+    }
+    let mut events = Vec::new();
+    for families in groups {
+        let sub = EventQuery {
+            families,
+            ..query.clone()
+        };
+        events.extend(query_family_group(client, config, token, &sub).await?);
+    }
+    events.sort_by_key(|e| std::cmp::Reverse(e.timestamp));
+    events.truncate(query.limit);
+    Ok(events)
+}
+
+/// Page through events for families that can share one request.
+async fn query_family_group(
+    client: &Client,
+    config: &Config,
+    token: &Token,
+    query: &EventQuery,
+) -> Result<Vec<AssuranceEvent>> {
     let url = format!("{}/dna/data/api/v1/assuranceEvents", config.dnac_url);
     let mut events = Vec::new();
     while events.len() < query.limit {
@@ -333,7 +358,7 @@ mod tests {
         })
         .await;
 
-        let q = query(EventFamily::CLIENTS.to_vec(), 60);
+        let q = query(vec![EventFamily::WirelessClient], 60);
         let events = query_events(&server.client, &server.config, &server.token, &q)
             .await
             .unwrap();
@@ -348,14 +373,8 @@ mod tests {
         assert_eq!(pages, [("1", "20"), ("21", "20"), ("41", "20")]);
         let first = &requests[0];
         assert_eq!(first.path, "/dna/data/api/v1/assuranceEvents");
-        assert_eq!(
-            first.params("deviceFamily"),
-            ["Wired Client", "Wireless Client"]
-        );
-        assert_eq!(
-            first.params("view"),
-            ["basic", "wiredClient", "wirelessClient"]
-        );
+        assert_eq!(first.params("deviceFamily"), ["Wireless Client"]);
+        assert_eq!(first.params("view"), ["basic", "wirelessClient"]);
         assert_eq!(first.param("clientMac"), Some("AA:BB:CC:DD:EE:FF"));
         assert_eq!(first.param("startTime"), Some("1000"));
         assert_eq!(first.param("order"), Some("desc"));
@@ -383,19 +402,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_family_combinations_the_api_does_not_support() {
-        let server = MockServer::start(|_| (200, "{}".into())).await;
-        for families in [
-            vec![EventFamily::Routers, EventFamily::WirelessClient],
-            vec![EventFamily::Routers, EventFamily::Ap],
-        ] {
-            let q = query(families, 10);
-            assert!(
-                query_events(&server.client, &server.config, &server.token, &q)
-                    .await
-                    .is_err()
-            );
-        }
-        assert!(server.requests().is_empty());
+    async fn splits_families_that_cannot_share_a_request() {
+        let server = MockServer::start(|req| {
+            let family = req.param("deviceFamily").unwrap().to_string();
+            let ts = if family == "Wired Client" { 10 } else { 20 };
+            let events = serde_json::json!([{"id": family, "timestamp": ts}]);
+            (200, serde_json::json!({"response": events}).to_string())
+        })
+        .await;
+        let q = query(
+            vec![
+                EventFamily::WiredClient,
+                EventFamily::WirelessClient,
+                EventFamily::Switches,
+                EventFamily::Routers,
+            ],
+            10,
+        );
+        let events = query_events(&server.client, &server.config, &server.token, &q)
+            .await
+            .unwrap();
+        let requests = server.requests();
+        let families: Vec<Vec<&str>> = requests.iter().map(|r| r.params("deviceFamily")).collect();
+        assert_eq!(
+            families,
+            [
+                vec!["Wired Client"],
+                vec!["Wireless Client"],
+                vec!["Switches and Hubs", "Routers"]
+            ]
+        );
+        // Merged newest first.
+        assert_eq!(events[0].timestamp, Some(20));
+        assert_eq!(events.len(), 3);
     }
 }

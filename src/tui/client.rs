@@ -16,9 +16,10 @@ use ratatui::{
 };
 use tokio::{runtime::Runtime, task::JoinHandle};
 
-use super::common::{Series, TerminalSession, latest_token, render_chart};
+use super::common::{Series, TerminalSession, centered, latest_token, render_chart};
 use crate::api::assurance::{
     TimeWindow,
+    clients::{MAX_USER_DEVICES, find_user_devices, is_username, pick_user_device},
     clienttrace::{ClientTrace, collect_client_trace},
     format_ms, format_number, format_opt_ms, truncate,
 };
@@ -26,8 +27,18 @@ use crate::helpers::{assurance_print::event_result, command_utils::CommandContex
 
 const EVENT_LIMIT: usize = 100;
 
+/// One of the devices being watched; a username can have several.
+struct Device {
+    mac: String,
+    label: String,
+}
+
 struct App {
     selector: String,
+    /// Set when the dashboard was opened for a network username.
+    username: Option<String>,
+    devices: Vec<Device>,
+    device: usize,
     hours: u32,
     refresh: Option<Duration>,
     trace: Option<std::result::Result<ClientTrace, String>>,
@@ -56,7 +67,8 @@ impl App {
     }
 }
 
-type Fetch = JoinHandle<Result<ClientTrace>>;
+/// A background trace, tagged with the index of the device it is for.
+type Fetch = JoinHandle<(usize, Result<ClientTrace>)>;
 
 pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
     ensure!(
@@ -66,25 +78,54 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
     let runtime = Runtime::new()?;
     let ctx = runtime.block_on(CommandContext::new())?;
     let client = http::build_client(&ctx.config)?;
-    // Fail fast on an unknown client before taking over the terminal.
-    let first = runtime.block_on(collect_client_trace(
-        &client,
-        &ctx.config,
-        &ctx.token,
-        &selector,
-        TimeWindow::last_hours(hours),
-        EVENT_LIMIT,
-    ))?;
+    // Resolve a username to the user's devices before taking over the terminal.
+    let (username, devices) = if is_username(&selector) {
+        let found = runtime.block_on(find_user_devices(
+            &client,
+            &ctx.config,
+            &ctx.token,
+            &selector,
+            false,
+            TimeWindow::last_hours(24),
+            MAX_USER_DEVICES,
+        ))?;
+        let best = pick_user_device(&selector, &found)?;
+        let name = best.username.clone().unwrap_or_else(|| selector.clone());
+        let devices: Vec<Device> = found
+            .clients
+            .iter()
+            .filter(|c| c.username.as_deref() == Some(name.as_str()))
+            .filter_map(|c| {
+                let mac = c.mac_address.clone()?;
+                let kind = c.name.clone().or(c.os_type.clone()).unwrap_or_default();
+                let tail = mac.get(mac.len().saturating_sub(5)..).unwrap_or(&mac);
+                Some(Device {
+                    label: if kind.is_empty() {
+                        mac.clone()
+                    } else {
+                        format!("{kind} …{tail}")
+                    },
+                    mac,
+                })
+            })
+            .collect();
+        (Some(name), devices)
+    } else {
+        (
+            None,
+            vec![Device {
+                mac: selector.clone(),
+                label: selector.clone(),
+            }],
+        )
+    };
+    ensure!(!devices.is_empty(), "No devices found for '{selector}'");
 
-    let spawn_fetch = || -> Fetch {
-        let (client, config, token, selector) = (
-            client.clone(),
-            ctx.config.clone(),
-            latest_token(&ctx.token),
-            selector.clone(),
-        );
+    let spawn_fetch = |index: usize, selector: String| -> Fetch {
+        let (client, config, token) =
+            (client.clone(), ctx.config.clone(), latest_token(&ctx.token));
         runtime.spawn(async move {
-            collect_client_trace(
+            let trace = collect_client_trace(
                 &client,
                 &config,
                 &token,
@@ -92,12 +133,21 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
                 TimeWindow::last_hours(hours),
                 EVENT_LIMIT,
             )
-            .await
+            .await;
+            (index, trace)
         })
     };
 
+    // Fail fast on an unknown client before taking over the terminal.
+    let first = runtime
+        .block_on(spawn_fetch(0, devices[0].mac.clone()))?
+        .1?;
+
     let mut app = App {
         selector: selector.clone(),
+        username,
+        devices,
+        device: 0,
         hours,
         refresh: (refresh_secs > 0).then(|| Duration::from_secs(refresh_secs)),
         trace: Some(Ok(first)),
@@ -111,18 +161,19 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
     let mut pending: Option<Fetch> = None;
     loop {
         if let Some(task) = pending.take_if(|t| t.is_finished()) {
-            app.trace = Some(match runtime.block_on(task)? {
-                Ok(trace) => Ok(trace),
-                Err(e) => Err(format!("{e:#}")),
-            });
-            app.fetched_at = Some(Instant::now());
-            app.move_selection(0);
+            let (index, result) = runtime.block_on(task)?;
+            // Ignore a trace for a device the user has already switched away from.
+            if index == app.device {
+                app.trace = Some(result.map_err(|e| format!("{e:#}")));
+                app.fetched_at = Some(Instant::now());
+                app.move_selection(0);
+            }
         }
         if pending.is_none()
             && let (Some(every), Some(at)) = (app.refresh, app.fetched_at)
             && at.elapsed() >= every
         {
-            pending = Some(spawn_fetch());
+            pending = Some(spawn_fetch(app.device, app.devices[app.device].mac.clone()));
         }
 
         session
@@ -139,7 +190,24 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Ok(());
                 }
-                KeyCode::Char('r') if pending.is_none() => pending = Some(spawn_fetch()),
+                KeyCode::Char('r') if pending.is_none() => {
+                    pending = Some(spawn_fetch(app.device, app.devices[app.device].mac.clone()));
+                }
+                KeyCode::Tab | KeyCode::BackTab if app.devices.len() > 1 => {
+                    let n = app.devices.len();
+                    app.device = if key.code == KeyCode::Tab {
+                        (app.device + 1) % n
+                    } else {
+                        (app.device + n - 1) % n
+                    };
+                    app.trace = None;
+                    app.show_detail = false;
+                    app.events.select(None);
+                    if let Some(old) = pending.take() {
+                        old.abort();
+                    }
+                    pending = Some(spawn_fetch(app.device, app.devices[app.device].mac.clone()));
+                }
                 KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
                 KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
                 KeyCode::PageUp => app.move_selection(-10),
@@ -151,22 +219,66 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
     }
 }
 
+/// Top bar listing a user's devices; Tab/Shift-Tab switch between them.
+fn draw_device_bar(frame: &mut Frame, area: Rect, app: &App) {
+    let user = app.username.as_deref().unwrap_or(&app.selector);
+    let mut spans = vec![Span::styled(
+        format!("User {user}: "),
+        Style::default().add_modifier(Modifier::BOLD),
+    )];
+    for (i, device) in app.devices.iter().enumerate() {
+        let style = if i == app.device {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        spans.push(Span::styled(format!(" {} ", device.label), style));
+        spans.push(Span::raw(" "));
+    }
+    if app.devices.len() > 1 {
+        spans.push(Span::styled(
+            "(Tab/Shift-Tab: switch device)",
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
 fn draw(frame: &mut Frame, app: &mut App, loading: bool) {
+    let mut body = frame.area();
+    if app.username.is_some() {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(0)])
+            .split(body);
+        draw_device_bar(frame, split[0], app);
+        body = split[1];
+    }
+    let device = &app.devices[app.device];
     let trace = match &app.trace {
         Some(Ok(trace)) => trace,
         Some(Err(error)) => {
             frame.render_widget(
                 Paragraph::new(format!(
                     "Could not load {}: {error}\n\nr: retry | q: quit",
-                    app.selector
+                    device.mac
                 ))
                 .wrap(Wrap { trim: true })
                 .block(Block::bordered().title("Catalysh - Client")),
-                frame.area(),
+                body,
             );
             return;
         }
-        None => return,
+        None => {
+            frame.render_widget(
+                Paragraph::new(format!("Loading {}…", device.mac))
+                    .block(Block::bordered().title("Catalysh - Client")),
+                body,
+            );
+            return;
+        }
     };
     let findings = trace.findings();
 
@@ -179,7 +291,7 @@ fn draw(frame: &mut Frame, app: &mut App, loading: bool) {
             Constraint::Length(10),
             Constraint::Length(1),
         ])
-        .split(frame.area());
+        .split(body);
 
     draw_header(frame, areas[0], trace);
     draw_findings(frame, areas[1], &findings);
@@ -204,8 +316,13 @@ fn draw(frame: &mut Frame, app: &mut App, loading: bool) {
             .map(|d| format!(" (auto every {}s)", d.as_secs()))
             .unwrap_or_default();
         format!(
-            "Last {}h, {age}{auto} | ↑↓ select event | Enter: details | r: refresh | q: quit",
-            app.hours
+            "Last {}h, {age}{auto} | ↑↓ select event | Enter: details{} | r: refresh | q: quit",
+            app.hours,
+            if app.devices.len() > 1 {
+                " | Tab: device"
+            } else {
+                ""
+            }
         )
     };
     frame.render_widget(
@@ -519,23 +636,4 @@ fn draw_trends(frame: &mut Frame, area: Rect, trace: &ClientTrace) {
         &signal,
         error.as_deref(),
     );
-}
-
-fn centered(area: Rect, width_pct: u16, height_pct: u16) -> Rect {
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - height_pct) / 2),
-            Constraint::Percentage(height_pct),
-            Constraint::Min(0),
-        ])
-        .split(area);
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - width_pct) / 2),
-            Constraint::Percentage(width_pct),
-            Constraint::Min(0),
-        ])
-        .split(vertical[1])[1]
 }

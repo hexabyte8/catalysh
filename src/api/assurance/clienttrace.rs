@@ -165,7 +165,13 @@ impl ClientTrace {
             .onboarding
             .as_ref()
             .and_then(|o| o.latest_failure_reason.as_deref())
-            .filter(|r| !r.is_empty())
+            // Catalyst Center reports "SUCCESS" (or similar) when the last onboarding worked.
+            .filter(|r| {
+                !r.is_empty()
+                    && !["success", "none", "n/a", "na"]
+                        .iter()
+                        .any(|ok| r.trim().eq_ignore_ascii_case(ok))
+            })
         {
             findings.push(format!("Latest onboarding failure: {reason}."));
         }
@@ -283,13 +289,19 @@ pub async fn collect_client_trace(
     let connected = detail.connected_network_device.as_ref();
     let device_id = connected.and_then(|d| d.connected_network_device_id.clone());
     let port_name = connected.and_then(|d| d.interface_name.clone());
-    let wired = detail
-        .client_type
-        .as_deref()
-        .is_some_and(|t| t.eq_ignore_ascii_case("wired"));
+    let client_type = detail.client_type.as_deref().unwrap_or_default();
+    let wired = client_type.eq_ignore_ascii_case("wired");
+    // Query only the client's own family when known; each family is a separate request.
+    let families = if wired {
+        vec![EventFamily::WiredClient]
+    } else if client_type.eq_ignore_ascii_case("wireless") {
+        vec![EventFamily::WirelessClient]
+    } else {
+        EventFamily::CLIENTS.to_vec()
+    };
 
     let event_query = EventQuery {
-        families: EventFamily::CLIENTS.to_vec(),
+        families,
         window,
         client_mac: Some(mac.clone()),
         ap_mac: None,

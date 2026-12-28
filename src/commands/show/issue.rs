@@ -39,7 +39,7 @@ pub struct IssueSearchArgs {
     /// Filter by what the issue affects
     #[arg(long, value_enum)]
     pub entity: Option<IssueEntity>,
-    /// Issues for a client MAC or IPv4 address
+    /// Issues for a client MAC, IPv4 address or network username
     #[arg(long, conflicts_with = "device")]
     pub client: Option<String>,
     /// Issues for a network device (hostname, IP, MAC, or serial)

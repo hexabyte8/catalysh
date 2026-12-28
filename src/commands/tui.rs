@@ -8,7 +8,7 @@ pub enum TuiCommands {
     Health,
     /// Watch one client's connection, events, issues and signal history
     Client {
-        /// Client MAC or IPv4 address
+        /// Client MAC, IPv4 address or network username
         client: String,
         /// Hours of history to show (1-168)
         #[arg(long, default_value_t = 4, value_parser = hours_arg)]

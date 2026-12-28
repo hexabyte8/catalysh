@@ -86,6 +86,42 @@ pub async fn get_device_metrics(
     Ok(resp.response)
 }
 
+/// Most devices `list_site_devices` returns; one page of the API.
+pub const MAX_SITE_DEVICES: usize = 500;
+
+/// Devices at a site and every site below it (buildings, floors), with health metrics,
+/// least healthy first.
+pub async fn list_site_devices(
+    client: &Client,
+    config: &Config,
+    token: &Token,
+    site_id: &str,
+) -> Result<Vec<AssuranceDevice>> {
+    let url = format!("{}/dna/data/api/v1/networkDevices", config.dnac_url);
+    let params = [
+        ("siteHierarchyId", format!("*{site_id}*")),
+        ("view", "configuration".to_string()),
+        ("view", "metrics".to_string()),
+        ("limit", MAX_SITE_DEVICES.to_string()),
+        ("offset", "1".to_string()),
+    ];
+    let page: PagedResponse<AssuranceDevice> =
+        http::get_authenticated_with_query(client, config, token, &url, &params).await?;
+    let mut devices = page.response;
+    let health = |d: &AssuranceDevice| {
+        d.metrics_details
+            .as_ref()
+            .and_then(|m| m.overall_health_score)
+            .unwrap_or(f64::INFINITY)
+    };
+    devices.sort_by(|a, b| {
+        health(a)
+            .total_cmp(&health(b))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(devices)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InterfaceStats {
@@ -157,4 +193,35 @@ pub async fn get_interface_stats(
         }
     }
     Ok(interfaces)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::MockServer;
+
+    #[tokio::test]
+    async fn site_devices_include_child_sites_and_sort_worst_first() {
+        let server = MockServer::start(|_| {
+            (
+                200,
+                serde_json::json!({"response": [
+                    {"name": "ap-b", "metricsDetails": {"overallHealthScore": 9}},
+                    {"name": "unknown"},
+                    {"name": "sw-a", "metricsDetails": {"overallHealthScore": 3}}
+                ]})
+                .to_string(),
+            )
+        })
+        .await;
+        let devices = list_site_devices(&server.client, &server.config, &server.token, "s1")
+            .await
+            .unwrap();
+        let names: Vec<_> = devices.iter().map(|d| d.name.as_deref().unwrap()).collect();
+        assert_eq!(names, ["sw-a", "ap-b", "unknown"]);
+        let req = &server.requests()[0];
+        assert_eq!(req.path, "/dna/data/api/v1/networkDevices");
+        assert_eq!(req.param("siteHierarchyId"), Some("*s1*"));
+        assert_eq!(req.params("view"), ["configuration", "metrics"]);
+    }
 }

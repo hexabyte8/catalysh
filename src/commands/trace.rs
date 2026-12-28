@@ -11,7 +11,7 @@ pub enum TraceCommands {
 
 #[derive(Debug, Args)]
 pub struct TraceClientArgs {
-    /// Client MAC or IPv4 address
+    /// Client MAC, IPv4 address or network username
     pub client: String,
     /// Hours of history to include (1-168)
     #[arg(long, default_value_t = 4, value_parser = hours_arg)]
