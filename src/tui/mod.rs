@@ -1,6 +1,16 @@
+mod apconfig;
+mod assign;
 pub mod client;
 mod common;
 pub mod connections;
+mod devicelist;
 mod drilldown;
+mod eventdetail;
 pub mod health;
+mod issuedetail;
+mod issuelist;
+pub mod issues;
+mod search;
 mod sitetree;
+mod timerange;
+mod triage;

@@ -11,7 +11,7 @@ mod test_support;
 
 use clap::Parser;
 use clap_repl::ClapEditor;
-use clap_repl::reedline::{DefaultPrompt, DefaultPromptSegment, FileBackedHistory};
+use clap_repl::reedline::FileBackedHistory;
 use commands::{Cli, route_command};
 use dirs::home_dir;
 use std::fs;
@@ -52,13 +52,9 @@ fn main() {
     }
 
     // No arguments → enter interactive REPL
-    let prompt = DefaultPrompt {
-        left_prompt: DefaultPromptSegment::Basic("catalysh".to_owned()),
-        ..DefaultPrompt::default()
-    };
-
+    // `user@host> ` for the configured Catalyst Center.
     let rl = ClapEditor::<Cli>::builder()
-        .with_prompt(Box::new(prompt))
+        .with_prompt(Box::new(app::prompt::ReplPrompt))
         .with_editor_hook(|reed| {
             let history_file = get_installation_dir().join("history");
             reed.with_history(Box::new(

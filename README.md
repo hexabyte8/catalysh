@@ -85,14 +85,14 @@ catalysh show health network
 
 ### REPL
 
-Run `catalysh` with no arguments to enter the interactive prompt. Commands have full history (up/down arrows), and the prompt shows your current context:
+Run `catalysh` with no arguments to enter the interactive prompt. Commands have full history (up/down arrows), and the prompt shows who you are signed in as and which Catalyst Center you are using (`user@host>`, from the saved configuration):
 
 ```
 $ catalysh
-catalysh> show device count
-catalysh> show client list --client-type wireless --limit 50
-catalysh> app config show
-catalysh> exit
+admin@dnac.corp.example.com> show device count
+admin@dnac.corp.example.com> show client list --client-type wireless --limit 50
+admin@dnac.corp.example.com> app config show
+admin@dnac.corp.example.com> exit
 ```
 
 History is persisted at `~/.catalysh/history` across sessions.
@@ -118,7 +118,7 @@ catalysh show device list all
 catalysh -o json show device list all | jq '.[] | {hostname, managementIpAddress}'
 
 # JSON output in the REPL
-catalysh> -o json show site list
+admin@dnac.corp.example.com> -o json show site list
 ```
 
 ---
@@ -247,9 +247,24 @@ catalysh show issue search --priority p1,p2 --status active
 |---|---|
 | `tui health` | View client health (good/fair/poor/idle counts for all, wired, and wireless clients), the full site hierarchy (areas, buildings, and floors) with network and client health and active issues per site, and charts of devices by health and issues by priority |
 | `tui connections [--minutes <n>] [--site-id <id>] [--ssid <ssid>]` | View client counts by connection type (default: last 60 minutes) |
-| `tui client <mac\|ip\|username> [--hours <n>] [--refresh <secs>]` | Live client troubleshooting view: status, findings, events, issues, and health and signal (or wired usage) charts (defaults: 4 hours, refresh every 60 seconds). Given a username, it shows all of that user's devices; `Tab`/`Shift-Tab` switch between them |
+| `tui client <mac\|ip\|username> [--hours <n>] [--refresh <secs>]` | Live client troubleshooting with seven days of history by default (up to 100 newest events, refresh every 60 seconds). `Enter` fetches the selected event's full details, formatted as labelled sections (result, client, location, AP and radio) with wireless child events as a step-by-step timeline (failed steps in red); `a` shows every attribute. `w` changes the time range. With a username, `Tab`/`Shift-Tab` switch between devices. |
+| `tui issues [--hours <n>]` | Browse every active Assurance issue (last 24 hours by default). The list reads every page of the API, so it is not capped; large lists take a few seconds to load. Press `s` to sort by most recent, priority, or site. `Enter` opens an issue's details, grouped and labelled (affected device, location, connectivity) with Cisco's suggested actions; `a` toggles the raw Catalyst Center attributes. `w` changes the time range. |
+| `tui devices [--unassigned]` | Browse every network device with its site and health. Devices without a site are listed first and marked *unassigned*; `u` shows all, only unassigned, or only assigned devices, and `o` sorts by site, name, or health. `Enter` opens a device. `Space` marks devices and `a` assigns the marked (or selected) devices to a site. Devices load several pages at a time and appear as they arrive. The list and the site list are cached for 10 minutes, so reopening the view or going back from a device is instant (`r` reloads). After an assignment, the devices move to their new site in the list without a reload. |
+| `tui device <device>` | Open one device by hostname, management IP, MAC, serial number, or UUID: its health, active issues, Command Runner triage, and, for APs, AP configuration. |
 
-Press `r` to refresh a dashboard or `q` to exit. In `tui health`, press `Space` (or `→`/`←`) to expand or collapse a site, and `Enter` to open it. The site view has three tabs (`Tab`/`←`/`→` or `1`–`3`): **Health** (device health by role with healthy/total counts, wired and wireless client health, data usage, and P1–P4 issue counts), **Issues** (active issues at the site and every site below it), and **Devices** (network devices at the site and its buildings and floors, least healthy first). Select an issue and press `Enter` for its full details, affected entity, and suggested actions. Select a device and press `Enter` for its health metrics (CPU, memory, link errors, discards, radio scores) and its own active issues, which you can open in turn. `Esc` goes back one level. Issues use the selected time range; each list shows up to 100 issues or 500 devices. Health shown is the latest available; the time range tabs (3h by default, `Tab` to switch) set the trend charts and the window for site issue counts. Site health loads on demand for the sites on screen. The site tree and per-site health use the `sites` and `siteHealthSummaries` APIs, which need Catalyst Center 2.3.7.6 or later. In `tui client`, use the arrow keys or `j`/`k` to select an event and `Enter` to show its details. `show client count` and `tui connections` use the [Catalyst Center 2.3.7.7 Assurance client count API](https://developer.cisco.com/docs/catalyst-center/2-3-7-7/retrieves-the-total-count-of-clients-by-applying-basic-filtering/). The counts are clients seen during the selected time window, not live sessions. Catalyst Center returns the total separately; it is not computed by adding the wired and wireless counts.
+**Device actions.** These work in any device view, whether opened from a site's **Devices** tab in `tui health`, from an issue (`d`), or with `tui device`:
+
+- `a` assigns the device to a building or floor with the [Assign network devices to a site API](https://developer.cisco.com/docs/catalyst-center/assign-network-devices-to-a-site/) (Catalyst Center 2.3.7.6+). Type to filter sites, `Enter` to choose, then `F8` to send. APs and sensors go on floors and other devices in buildings. Provisioned devices cannot be moved this way. The view follows the task with a progress spinner; afterwards the device list shows the new site without reloading. This also works from a site's **Devices** tab.
+- `t` runs read-only `show` commands with Command Runner, like **Run Commands** in Catalyst Center. Presets depend on the device type (switch, router, wireless controller, or AP). Press `Space` to choose commands, `a` to add your own, and `Enter` to run; the output appears in the view. From an issue, `t` preselects its suggested commands. Command Runner cannot run commands on APs, so AP commands run on the AP's controller (`show ap name <ap> ...`). The commands and syntax must be allowed by Command Runner on that platform.
+- `c` (APs only) shows the AP's current settings and lets you change any of them with the [Configure Access Points V2 API](https://developer.cisco.com/docs/catalyst-center/2-3-7-9/configure-access-points-v2/): hostname, admin status, AP mode, failover priority, LED status and brightness, location (or `@site`), primary/secondary/tertiary controllers, CleanAir per band, and per-radio settings for the 2.4 GHz, 5 GHz, 6 GHz, and XOR radios (admin status, role, channel, width, power, antenna, gain, cable, and cable loss; the XOR radio also has its band). Most settings are picked from a list: `←`/`→` steps through the choices, and `Space` (or typing) opens a filterable list. Controllers are the wireless controllers in inventory plus the AP's current ones; channels and widths match each radio's band. Only the hostname, location, antenna and cable names, and cable loss are typed. Settings left at *unchanged* are not sent (`Del` resets one). `Enter` reviews the exact request; nothing is sent until you press `F8`. While Catalyst Center works, a spinner shows the elapsed time, the task ID, and its progress. The view then reports whether the task completed or failed. This requires permission to configure APs.
+
+To exercise the API contracts without a Catalyst Center instance, run `cargo test --locked`. The tests use a local mock controller to check the request formats for client history, event and issue details, Command Runner batches and output files, and AP configuration and task status. They do not authenticate to or change live infrastructure.
+
+Press `r` to refresh a dashboard or `q` to exit. In `tui health`, press `Space` (or `→`/`←`) to expand or collapse a site, and `Enter` to open it. The site view has three tabs (`Tab`/`←`/`→` or `1`–`3`): **Health** (device health by role with healthy/total counts, wired and wireless client health, data usage, and P1–P4 issue counts), **Issues** (active issues at the site and every site below it; `s` sorts by most recent, priority, or site), and **Devices** (network devices at the site and its buildings and floors, least healthy first). Select an issue and press `Enter` for its full details, affected entity, and suggested actions. Select a device and press `Enter` for its health metrics (CPU, memory, link errors, discards, radio scores) and its own active issues, which you can open in turn. `Esc` goes back one level. Issues use the selected time range; each list shows every matching issue and up to 500 devices. Health shown is the latest available; the time range tabs (3h by default, `Tab` to switch) set the trend charts and the window for site issue counts. Site health loads on demand for the sites on screen. The site tree and per-site health use the `sites` and `siteHealthSummaries` APIs, which need Catalyst Center 2.3.7.6 or later. In `tui client`, use the arrow keys or `j`/`k` to select an event and `Enter` to show its details.
+
+**Search.** Press `/` in `tui issues`, `tui devices`, `tui device`, `tui client` (events), `tui health` (site tree), and the drill-down issue and device lists to filter as you type. Every word must appear (case-insensitive) in the name, site, category, priority, IP, MAC, serial, or (for issues) the affected device's attributes. `Enter` keeps the filter, and `Esc` clears it.
+
+**Time ranges.** In `tui client`, `tui health`, `tui issues`, and `tui device`, press `w` to pick the time range: a preset (3h, 24h, 7d, and in the health and issue views 30d), or a custom **From**/**To** window. Each accepts `YYYY-MM-DD HH:MM`, `YYYY-MM-DD` (as **To**, the end of that day), `HH:MM` (today), `today`, `yesterday`, `now`, or an offset such as `-2h`, `-30m`, or `-3d`. Press `Enter` to apply or `Esc` to cancel. Client events go back at most 7 days. A custom window is fixed, so the client view stops auto-refreshing. In `tui health` the window also sets the site issue counts and the issue lists in drill-down views; trend charts show at most the last 7 days of it. `show client count` and `tui connections` use the [Catalyst Center 2.3.7.7 Assurance client count API](https://developer.cisco.com/docs/catalyst-center/2-3-7-7/retrieves-the-total-count-of-clients-by-applying-basic-filtering/). The counts are clients seen during the selected time window, not live sessions. Catalyst Center returns the total separately; it is not computed by adding the wired and wireless counts.
 
 ```bash
 catalysh -o json show client count --by-type --minutes 30
@@ -345,7 +360,7 @@ The `exec` subcommand is asynchronous. Use `show task get <task-id>` to poll for
 ### config
 
 ```bash
-catalysh> config
+admin@dnac.corp.example.com> config
 ```
 
 Enters a sub-REPL in configuration mode for making configuration changes interactively.

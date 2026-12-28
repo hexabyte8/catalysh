@@ -19,7 +19,7 @@ fn handle_command_runner(subcommand: CommandRunnerCommands) {
                 let mut device_uuids: Vec<String> = Vec::new();
                 for selector in devices.split(',').map(|s| s.trim()) {
                     // If it already looks like a UUID (8-4-4-4-12 hex), use it directly
-                    if is_uuid(selector) {
+                    if resolver::is_uuid(selector) {
                         device_uuids.push(selector.to_string());
                     } else {
                         match resolver::resolve_device_id(&ctx.config, &ctx.token, selector).await {
@@ -73,16 +73,4 @@ fn handle_command_runner(subcommand: CommandRunnerCommands) {
         }
         Ok(())
     });
-}
-
-/// Return true if the string looks like a UUID (8-4-4-4-12 hex groups).
-fn is_uuid(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('-').collect();
-    matches!(parts.as_slice(), [a, b, c, d, e]
-        if a.len() == 8 && b.len() == 4 && c.len() == 4 && d.len() == 4 && e.len() == 12
-        && a.chars().all(|c| c.is_ascii_hexdigit())
-        && b.chars().all(|c| c.is_ascii_hexdigit())
-        && c.chars().all(|c| c.is_ascii_hexdigit())
-        && d.chars().all(|c| c.is_ascii_hexdigit())
-        && e.chars().all(|c| c.is_ascii_hexdigit()))
 }

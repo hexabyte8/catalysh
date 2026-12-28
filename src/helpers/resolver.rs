@@ -6,6 +6,17 @@ use crate::api::devices::getdevicelist::{self, AllDevices};
 use crate::app::config::Config;
 use anyhow::{Result, anyhow};
 
+pub fn is_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
 /// Normalise a MAC address string by removing all separators (`:`, `-`, `.`) and
 /// converting to lowercase so different formats compare equal.
 fn norm_mac(mac: &str) -> String {

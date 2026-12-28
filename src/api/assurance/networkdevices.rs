@@ -122,6 +122,101 @@ pub async fn list_site_devices(
     Ok(devices)
 }
 
+/// Page size of the network devices API (its maximum).
+const DEVICE_PAGE: usize = 500;
+/// Stop after this many pages (50,000 devices), in case a controller ignores the offset.
+const MAX_DEVICE_PAGES: usize = 100;
+
+/// Pages fetched at once when the device count is known.
+const PARALLEL_DEVICE_PAGES: usize = 4;
+
+#[derive(Deserialize)]
+struct Count {
+    count: Option<usize>,
+}
+
+/// Number of network devices Assurance knows.
+pub async fn count_devices(client: &Client, config: &Config, token: &Token) -> Result<usize> {
+    let url = format!("{}/dna/data/api/v1/networkDevices/count", config.dnac_url);
+    let counted: DataResponse<Count> = http::get_authenticated(client, config, token, &url).await?;
+    counted
+        .response
+        .count
+        .ok_or_else(|| anyhow::anyhow!("No device count returned"))
+}
+
+/// Every network device Assurance knows, with site and health, by name. Each page is
+/// passed to `on_page` with the total (if the count API answered) as it arrives;
+/// returning false stops loading.
+pub async fn list_all_devices_with(
+    client: &Client,
+    config: &Config,
+    token: &Token,
+    mut on_page: impl FnMut(&[AssuranceDevice], Option<usize>) -> bool,
+) -> Result<Vec<AssuranceDevice>> {
+    use futures_util::StreamExt;
+    let url = format!("{}/dna/data/api/v1/networkDevices", config.dnac_url);
+    let fetch = |page: usize| {
+        let url = url.clone();
+        async move {
+            let params = [
+                ("view", "configuration".to_string()),
+                ("view", "metrics".to_string()),
+                ("limit", DEVICE_PAGE.to_string()),
+                ("offset", (page * DEVICE_PAGE + 1).to_string()),
+            ];
+            http::get_authenticated_with_query::<PagedResponse<AssuranceDevice>, _>(
+                client, config, token, &url, &params,
+            )
+            .await
+            .map(|p| p.response)
+        }
+    };
+    let mut devices: Vec<AssuranceDevice> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // Adds a page, reporting its new devices; returns how many the page held.
+    let mut take = |batch: Vec<AssuranceDevice>,
+                    devices: &mut Vec<AssuranceDevice>,
+                    total: Option<usize>|
+     -> Result<(usize, usize)> {
+        let (len, before) = (batch.len(), devices.len());
+        devices.extend(
+            batch
+                .into_iter()
+                .filter(|d| d.id.as_ref().is_none_or(|id| seen.insert(id.clone()))),
+        );
+        anyhow::ensure!(
+            on_page(&devices[before..], total),
+            "Stopped loading devices"
+        );
+        Ok((len, devices.len() - before))
+    };
+
+    let total = count_devices(client, config, token).await.ok();
+    let (mut page, mut more) = (0, true);
+    if let Some(total) = total {
+        let pages = total.div_ceil(DEVICE_PAGE).clamp(1, MAX_DEVICE_PAGES);
+        let mut stream = futures_util::stream::iter(0..pages)
+            .map(fetch)
+            .buffered(PARALLEL_DEVICE_PAGES);
+        let mut last = 0;
+        while let Some(batch) = stream.next().await {
+            last = take(batch?, &mut devices, Some(total))?.0;
+        }
+        // The count can be stale; keep going while pages come back full.
+        page = pages;
+        more = last >= DEVICE_PAGE;
+    }
+    while more && page < MAX_DEVICE_PAGES {
+        let (len, added) = take(fetch(page).await?, &mut devices, total)?;
+        // A controller that ignores the offset would return the same page forever.
+        more = len >= DEVICE_PAGE && added > 0;
+        page += 1;
+    }
+    devices.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(devices)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InterfaceStats {
@@ -199,6 +294,68 @@ pub async fn get_interface_stats(
 mod tests {
     use super::*;
     use crate::test_support::MockServer;
+
+    #[tokio::test]
+    async fn loads_device_pages_in_parallel_and_reports_progress() {
+        let server = MockServer::start(|req| match req.path.as_str() {
+            "/dna/data/api/v1/networkDevices/count" => {
+                (200, r#"{"response":{"count":1100},"version":"1.0"}"#.into())
+            }
+            _ => {
+                let offset: usize = req.param("offset").unwrap().parse().unwrap();
+                let n = 1100usize.saturating_sub(offset - 1).min(500);
+                let page: Vec<_> = (0..n)
+                    .map(|i| serde_json::json!({"id": format!("d{}", offset + i)}))
+                    .collect();
+                (200, serde_json::json!({"response": page}).to_string())
+            }
+        })
+        .await;
+        let mut seen = Vec::new();
+        let devices =
+            list_all_devices_with(&server.client, &server.config, &server.token, |p, t| {
+                seen.push((p.len(), t));
+                true
+            })
+            .await
+            .unwrap();
+        assert_eq!(devices.len(), 1100);
+        assert_eq!(
+            seen,
+            [(500, Some(1100)), (500, Some(1100)), (100, Some(1100))]
+        );
+        let mut offsets: Vec<String> = server
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/dna/data/api/v1/networkDevices")
+            .map(|r| r.param("offset").unwrap().to_string())
+            .collect();
+        offsets.sort();
+        assert_eq!(offsets, ["1", "1001", "501"]);
+    }
+
+    #[tokio::test]
+    async fn pages_until_short_when_the_count_is_unavailable() {
+        let server = MockServer::start(|req| match req.path.as_str() {
+            "/dna/data/api/v1/networkDevices/count" => (404, "{}".into()),
+            _ if req.param("offset") == Some("1") => {
+                let page: Vec<_> = (0..500)
+                    .map(|i| serde_json::json!({"id": format!("d{i}")}))
+                    .collect();
+                (200, serde_json::json!({"response": page}).to_string())
+            }
+            _ => (200, r#"{"response":[{"id":"last"}]}"#.into()),
+        })
+        .await;
+        let devices =
+            list_all_devices_with(&server.client, &server.config, &server.token, |_, t| {
+                assert_eq!(t, None);
+                true
+            })
+            .await
+            .unwrap();
+        assert_eq!(devices.len(), 501);
+    }
 
     #[tokio::test]
     async fn site_devices_include_child_sites_and_sort_worst_first() {

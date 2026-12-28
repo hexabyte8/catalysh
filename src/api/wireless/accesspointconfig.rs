@@ -122,3 +122,54 @@ pub async fn get_ap_config(config: &Config, token: &Token, mac_address: &str) ->
     let ap_config = resp.json::<ApConfig>().await?;
     Ok(ap_config)
 }
+
+/// Submit a reviewed Configure Access Points V2 request and return its task ID.
+pub async fn configure_access_points(
+    client: &reqwest::Client,
+    config: &Config,
+    token: &Token,
+    payload: &serde_json::Value,
+) -> Result<String> {
+    use crate::api::workflows::approvision::ApProvisionResponse;
+
+    let url = format!(
+        "{}/dna/intent/api/v2/wireless/accesspoint-configuration",
+        config.dnac_url
+    );
+    let result: ApProvisionResponse =
+        http::post_authenticated(client, config, token, &url, payload).await?;
+    result
+        .response
+        .and_then(|task| task.task_id)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow!("Configure Access Points did not return a task ID"))
+}
+
+/// Current AP settings (name, mode, LEDs, controllers, radios) by AP ethernet MAC.
+pub async fn get_ap_configuration(
+    client: &reqwest::Client,
+    config: &Config,
+    token: &Token,
+    ethernet_mac: &str,
+) -> Result<serde_json::Value> {
+    let url = format!(
+        "{}/dna/intent/api/v1/wireless/accesspoint-configuration/summary",
+        config.dnac_url
+    );
+    let found: serde_json::Value =
+        http::get_authenticated_with_query(client, config, token, &url, &[("key", ethernet_mac)])
+            .await?;
+    // Releases differ on whether the summary is wrapped in `response` or a list.
+    let found = match found.get("response") {
+        Some(inner) => inner.clone(),
+        None => found,
+    };
+    let found = match found {
+        serde_json::Value::Array(mut items) if !items.is_empty() => items.swap_remove(0),
+        other => other,
+    };
+    if !found.is_object() {
+        return Err(anyhow!("No AP configuration returned for {ethernet_mac}"));
+    }
+    Ok(found)
+}

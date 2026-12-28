@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "catalysh"
-version = "0.9.5"
+version = "0.10.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -243,6 +243,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "env_logger",
+ "futures-util",
  "log",
  "prettytable",
  "rand",

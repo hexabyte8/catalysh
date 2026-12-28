@@ -140,10 +140,9 @@ pub fn pick_user_device<'a>(
     devices: &'a UserDevices,
 ) -> Result<&'a ClientListItem> {
     let names = devices.usernames();
-    let best = devices
-        .clients
-        .first()
-        .ok_or_else(|| anyhow!("No client found for username '{username}' in the last 24 hours"))?;
+    let best = devices.clients.first().ok_or_else(|| {
+        anyhow!("No client found for username '{username}' in the requested time range")
+    })?;
     let best_is_exact = best
         .username
         .as_deref()
@@ -214,23 +213,49 @@ pub async fn resolve_client_mac(
         .ok_or_else(|| anyhow!("No client found with IP address {selector}"))
 }
 
-/// Find a client by MAC address, IPv4 address or username and return its full detail.
+/// Find a client by MAC address, IPv4 address or username and return its full detail
+/// as seen during `window`. Without a window Catalyst Center only searches the last 24
+/// hours, so a client seen earlier in the week would not be found.
 pub async fn find_client(
     client: &Client,
     config: &Config,
     token: &Token,
     selector: &str,
+    window: TimeWindow,
 ) -> Result<ClientListItem> {
     let mac = resolve_client_mac(client, config, token, selector).await?;
+    match client_detail(client, config, token, &mac, window).await {
+        Ok(found) => Ok(found),
+        Err(e) => {
+            // Not seen in a narrow window: show its latest record from the past week.
+            let week = TimeWindow::last_hours(super::MAX_WINDOW_HOURS);
+            if window.end_time.saturating_sub(window.start_time)
+                >= week.end_time.saturating_sub(week.start_time)
+            {
+                return Err(e);
+            }
+            client_detail(client, config, token, &mac, week)
+                .await
+                .map_err(|_| e)
+        }
+    }
+}
+
+async fn client_detail(
+    client: &Client,
+    config: &Config,
+    token: &Token,
+    mac: &str,
+    window: TimeWindow,
+) -> Result<ClientListItem> {
     let url = format!("{}/dna/data/api/v1/clients/{}", config.dnac_url, mac);
+    let (start, end) = (window.start_time.to_string(), window.end_time.to_string());
+    let mut params = vec![("startTime", start.as_str()), ("endTime", end.as_str())];
     let basic: DataResponse<ClientListItem> =
-        http::get_authenticated(client, config, token, &url).await?;
+        http::get_authenticated_with_query(client, config, token, &url, &params).await?;
+    params.extend(views(basic.response.client_type.as_deref()));
     let detailed = http::get_authenticated_with_query::<DataResponse<ClientListItem>, _>(
-        client,
-        config,
-        token,
-        &url,
-        &views(basic.response.client_type.as_deref()),
+        client, config, token, &url, &params,
     )
     .await;
     // Fall back to the basic record if this release rejects one of the views.
@@ -251,6 +276,53 @@ mod username_tests {
         assert!(is_username("jdoe"));
         assert!(!is_username("aa:bb:cc:dd:ee:ff"));
         assert!(!is_username("10.1.2.3"));
+    }
+
+    #[tokio::test]
+    async fn finds_clients_seen_earlier_in_the_window() {
+        const WEEK_MS: u64 = 168 * 3_600_000;
+        // Like Catalyst Center: a client last seen 3 days ago is only found when the
+        // window reaches back that far.
+        let server = MockServer::start(|req| {
+            let start: u64 = req.param("startTime").unwrap_or("0").parse().unwrap();
+            let end: u64 = req.param("endTime").unwrap_or("0").parse().unwrap();
+            if end.saturating_sub(start) >= 72 * 3_600_000 {
+                (
+                    200,
+                    r#"{"response":{"macAddress":"66:8E:ED:6F:D1:62","type":"Wireless"}}"#.into(),
+                )
+            } else {
+                (
+                    404,
+                    r#"{"response":[{"errorCode":1005,"message":"Entity not found"}]}"#.into(),
+                )
+            }
+        })
+        .await;
+        let mac = "66:8e:ed:6f:d1:62";
+        let week = TimeWindow::last_hours(168);
+        let found = find_client(&server.client, &server.config, &server.token, mac, week)
+            .await
+            .unwrap();
+        assert_eq!(found.mac_address.as_deref(), Some("66:8E:ED:6F:D1:62"));
+        let first = &server.requests()[0];
+        assert_eq!(first.path, "/dna/data/api/v1/clients/66:8E:ED:6F:D1:62");
+        let span = first.param("endTime").unwrap().parse::<u64>().unwrap()
+            - first.param("startTime").unwrap().parse::<u64>().unwrap();
+        assert_eq!(span, WEEK_MS);
+        assert!(server.requests()[1].params("view").len() > 1);
+
+        // A 3-hour window misses it, so the last week is used for the client record.
+        let found = find_client(
+            &server.client,
+            &server.config,
+            &server.token,
+            mac,
+            TimeWindow::last_hours(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.mac_address.as_deref(), Some("66:8E:ED:6F:D1:62"));
     }
 
     #[tokio::test]

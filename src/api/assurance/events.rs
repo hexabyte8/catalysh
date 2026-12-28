@@ -297,7 +297,13 @@ pub async fn get_event(
     token: &Token,
     id: &str,
 ) -> Result<AssuranceEvent> {
-    let url = format!("{}/dna/data/api/v1/assuranceEvents/{}", config.dnac_url, id);
+    let mut url = reqwest::Url::parse(&format!(
+        "{}/dna/data/api/v1/assuranceEvents",
+        config.dnac_url
+    ))?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("Invalid Catalyst Center URL"))?
+        .push(id);
     let params = [
         ("view", "basic"),
         ("view", "network"),
@@ -306,7 +312,7 @@ pub async fn get_event(
         ("view", "wirelessClient"),
     ];
     let resp: DataResponse<AssuranceEvent> =
-        http::get_authenticated_with_query(client, config, token, &url, &params).await?;
+        http::get_authenticated_with_query(client, config, token, url.as_str(), &params).await?;
     let mut event = resp.response;
     if event.child_events.is_empty()
         && event.device_family.as_deref() == Some(EventFamily::WirelessClient.api_value())
@@ -327,6 +333,42 @@ pub async fn get_event(
 mod tests {
     use super::*;
     use crate::test_support::MockServer;
+
+    #[tokio::test]
+    async fn fetches_all_event_views_and_wireless_children() {
+        let server = MockServer::start(|req| match req.path.as_str() {
+            "/dna/data/api/v1/assuranceEvents/event%231" => (
+                200,
+                r#"{"response":{"id":"event#1","deviceFamily":"Wireless Client","authServerIp":"192.0.2.1"}}"#.into(),
+            ),
+            "/dna/data/api/v1/assuranceEvents/event%231/childEvents" => (
+                200,
+                r#"{"response":[{"name":"Association Start","wirelessEventType":1}]}"#.into(),
+            ),
+            _ => (404, "{}".into()),
+        }).await;
+        let event = get_event(&server.client, &server.config, &server.token, "event#1")
+            .await
+            .unwrap();
+        assert_eq!(event.other["authServerIp"], "192.0.2.1");
+        assert_eq!(
+            event.child_events[0].name.as_deref(),
+            Some("Association Start")
+        );
+        assert_eq!(event.child_events[0].other["wirelessEventType"], 1);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|req| req.method == "GET" && req.headers["x-auth-token"] == "mock-token")
+        );
+        assert_eq!(
+            requests[0].params("view"),
+            ["basic", "network", "ap", "wiredClient", "wirelessClient"]
+        );
+        assert!(requests[1].query.is_empty());
+    }
 
     fn query(families: Vec<EventFamily>, limit: usize) -> EventQuery {
         EventQuery {

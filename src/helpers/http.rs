@@ -6,6 +6,22 @@ use crate::app::config::Config;
 use anyhow::{Result, anyhow};
 use reqwest::{Certificate, Client, RequestBuilder, StatusCode};
 
+/// Catalyst Center answered 429 Too Many Requests. Callers that page through an API
+/// can downcast to this to wait and retry instead of failing.
+#[derive(Debug)]
+pub struct RateLimited {
+    /// The controller's `Retry-After`, when it sent one.
+    pub retry_after: Option<std::time::Duration>,
+}
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Catalyst Center API rate limit reached")
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
 /// Build a `reqwest::Client` respecting the SSL verification setting and any
 /// custom CA certificates installed via `app config install-cert`.
 pub fn build_client(config: &Config) -> Result<Client> {
@@ -120,14 +136,25 @@ where
     }
 
     let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_secs);
     let body = resp.text().await?;
     if !status.is_success() {
         let detail = body.trim();
-        return Err(if detail.is_empty() {
-            anyhow!("Request to {} failed: {}", url, status)
+        let message = if detail.is_empty() {
+            format!("Request to {} failed: {}", url, status)
         } else {
             let detail: String = detail.chars().take(500).collect();
-            anyhow!("Request to {} failed: {}: {}", url, status, detail)
+            format!("Request to {} failed: {}: {}", url, status, detail)
+        };
+        return Err(if status == StatusCode::TOO_MANY_REQUESTS {
+            anyhow::Error::new(RateLimited { retry_after }).context(message)
+        } else {
+            anyhow!(message)
         });
     }
 

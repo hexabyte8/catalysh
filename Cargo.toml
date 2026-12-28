@@ -1,6 +1,6 @@
 [package]
 name = "catalysh"
-version = "0.9.5"
+version = "0.10.0"
 edition = "2024"
 description = "A command line utility for interaction with Cisco's Catalyst Center, utilizing its API"
 repository = "https://github.com/hexabyte8/catalysh"
@@ -34,3 +34,4 @@ chrono = "0.4.26"
 anyhow = "1.0.93"
 ratatui = "0.29"
 crossterm = "0.28"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
