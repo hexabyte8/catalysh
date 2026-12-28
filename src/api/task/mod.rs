@@ -69,3 +69,26 @@ pub async fn get_task_with_client(
     let url = format!("{}/dna/intent/api/v1/task/{}", config.dnac_url, task_id);
     http::get_authenticated(client, config, token, &url).await
 }
+
+/// Poll a task until it fails, ends, or `max_wait` passes, and return its last status.
+pub async fn follow_task(
+    client: &reqwest::Client,
+    config: &Config,
+    token: &Token,
+    task_id: &str,
+    poll: std::time::Duration,
+    max_wait: std::time::Duration,
+) -> Result<Task> {
+    let started = std::time::Instant::now();
+    loop {
+        let task = get_task_with_client(client, config, token, task_id)
+            .await?
+            .response
+            .ok_or_else(|| anyhow::anyhow!("No details returned for the task"))?;
+        let ended = task.is_error == Some(true) || task.end_time.is_some_and(|t| t > 0);
+        if ended || started.elapsed() >= max_wait {
+            return Ok(task);
+        }
+        tokio::time::sleep(poll).await;
+    }
+}

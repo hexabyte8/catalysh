@@ -1672,6 +1672,11 @@ mod tests {
                     wrap(json!({"id":AP,"name":"TVC-04-AP117","deviceFamily":"Unified AP"}))
                 }
                 (_, "/dna/data/api/v1/assuranceIssues") => wrap(json!([])),
+                ("GET", "/dna/intent/api/v1/network-device")
+                    if req.param("family") == Some("Wireless Controller") =>
+                {
+                    wrap(json!([{"hostname":"wlc-9","managementIpAddress":"10.0.0.9"}]))
+                }
                 (_, p) if p == format!("/dna/intent/api/v1/network-device/{AP}") => wrap(json!({
                     "id":AP, "hostname":"TVC-04-AP117", "family":"Unified AP",
                     "apEthernetMacAddress":"dc:8c:37:80:a4:20"
@@ -1707,10 +1712,21 @@ mod tests {
         };
         let target = ap.target.as_ref().unwrap().as_ref().unwrap();
         assert_eq!(target.ethernet_mac, "dc:8c:37:80:a4:20");
-        assert_eq!(target.current[7], "wlc-1,10.96.255.20");
+        use apconfig::{RadioSetting, Setting, field_index};
         assert_eq!(
-            target.current[14],
-            "admin enabled · channel 36 (global) · power 3 (global)"
+            target.current[field_index(Setting::Controller(0))],
+            "wlc-1,10.96.255.20"
+        );
+        let radio5 = |s| target.current[field_index(Setting::Radio(1, s))].clone();
+        assert_eq!(radio5(RadioSetting::Channel), "36 (global)");
+        assert_eq!(radio5(RadioSetting::Power), "3 (global)");
+        // Controllers to choose from come from inventory, plus the AP's own.
+        assert_eq!(
+            target.controllers,
+            [
+                ("wlc-1".to_string(), "10.96.255.20".to_string()),
+                ("wlc-9".to_string(), "10.0.0.9".to_string())
+            ]
         );
         assert!(drill.captures_text());
         let screen = render_all_sizes(&mut drill);
@@ -1722,7 +1738,7 @@ mod tests {
         for _ in 0..4 {
             press(&mut drill, KeyCode::Down);
         }
-        type_text(&mut drill, "off");
+        press(&mut drill, KeyCode::Left);
         assert!(press(&mut drill, KeyCode::Enter).is_empty());
         assert!(!drill.captures_text());
         let requests = press(&mut drill, KeyCode::F(8));

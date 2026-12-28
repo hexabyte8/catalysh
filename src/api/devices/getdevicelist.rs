@@ -110,6 +110,36 @@ pub async fn get_device_by_id(
     Ok(found.response)
 }
 
+/// Hostname and management IP of every wireless controller in inventory.
+pub async fn list_wireless_controllers(
+    client: &reqwest::Client,
+    config: &Config,
+    token: &Token,
+) -> Result<Vec<(String, String)>> {
+    let url = format!("{}/dna/intent/api/v1/network-device", config.dnac_url);
+    let found: DevicesResponse = http::get_authenticated_with_query(
+        client,
+        config,
+        token,
+        &url,
+        &[("family", "Wireless Controller"), ("limit", "500")],
+    )
+    .await?;
+    let mut controllers: Vec<(String, String)> = found
+        .response
+        .into_iter()
+        .filter_map(|d| {
+            Some((
+                d.hostname.filter(|h| !h.is_empty())?,
+                d.management_ip_address.unwrap_or_default(),
+            ))
+        })
+        .collect();
+    controllers.sort();
+    controllers.dedup();
+    Ok(controllers)
+}
+
 /// Inventory record for the device with this management IP, if any.
 pub async fn find_device_by_ip(
     client: &reqwest::Client,
