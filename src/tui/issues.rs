@@ -33,17 +33,26 @@ pub fn launch(hours: u32, device: Option<&str>) -> Result<()> {
     };
     let mut session = TerminalSession::start(if device.is_some() { "device" } else { "issues" })?;
     let (tx, rx) = channel();
+    let notify = tx.clone();
+    let fetcher = drill.fetcher(move |panel, reply| {
+        let _ = notify.send((panel, reply));
+    });
     let spawn = |requests: Vec<Request>| {
         let window = TimeWindow::last_hours(hours);
         for request in requests {
-            let (tx, client, config, token) = (
+            let (tx, client, config, token, fetcher) = (
                 tx.clone(),
                 client.clone(),
                 ctx.config.clone(),
                 latest_token(&ctx.token),
+                fetcher.clone(),
             );
             runtime.spawn(async move {
-                let _ = tx.send(request.fetch(&client, &config, &token, window).await);
+                let _ = tx.send(
+                    request
+                        .fetch(&client, &config, &token, window, &fetcher)
+                        .await,
+                );
             });
         }
     };

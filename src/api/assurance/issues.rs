@@ -4,8 +4,9 @@
 use super::{DataResponse, TimeWindow};
 use crate::api::authentication::auth::Token;
 use crate::app::config::Config;
-use crate::helpers::http;
-use anyhow::Result;
+use crate::helpers::http::{self, RateLimited};
+use crate::helpers::ratelimit::RateLimiter;
+use anyhow::{Result, bail};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -206,6 +207,17 @@ struct IssuePage {
 /// Pages fetched at once after the first page reports the total.
 const PARALLEL_PAGES: usize = 4;
 
+/// Catalyst Center allows about 100 issue-list calls a minute. Stay under that, with
+/// room for other tools, so a large site loads steadily instead of hitting 429.
+pub static ISSUE_API: RateLimiter = if cfg!(test) {
+    RateLimiter::new(1e9, 1e12)
+} else {
+    RateLimiter::new(20.0, 80.0)
+};
+
+/// Times to retry a page that is still rate limited after pacing.
+const RATE_LIMIT_RETRIES: u32 = 6;
+
 async fn fetch_issue_page(
     client: &Client,
     config: &Config,
@@ -213,41 +225,84 @@ async fn fetch_issue_page(
     url: &str,
     params: &[(&'static str, String)],
 ) -> Result<IssuePage> {
-    let mut delay = std::time::Duration::from_millis(500);
-    for _ in 0..3 {
+    let mut attempt = 0;
+    loop {
+        ISSUE_API.acquire().await;
         match http::get_authenticated_with_query(client, config, token, url, params).await {
-            Err(e) if format!("{e}").contains("429") => {
-                tokio::time::sleep(delay).await;
-                delay *= 2;
+            Err(e) if attempt < RATE_LIMIT_RETRIES => {
+                let Some(limited) = e.downcast_ref::<RateLimited>() else {
+                    return Err(e);
+                };
+                attempt += 1;
+                // Every caller waits, so parallel pages do not keep hitting the limit.
+                let wait = limited
+                    .retry_after
+                    .unwrap_or(std::time::Duration::from_secs(10 * attempt as u64))
+                    .min(std::time::Duration::from_secs(60));
+                ISSUE_API.back_off(wait);
             }
             result => return result,
         }
     }
-    http::get_authenticated_with_query(client, config, token, url, params).await
 }
 
-/// Issues matching `query`, newest first, up to `query.limit` (`usize::MAX` for all). The API returns at most
-/// 25 issues per request, so this follows every page; once the first page reports the
-/// total, the remaining pages are fetched a few at a time in parallel.
+/// Issues matching `query`, newest first, up to `query.limit` (`usize::MAX` for all).
 pub async fn search_issues(
     client: &Client,
     config: &Config,
     token: &Token,
     query: &IssueQuery,
 ) -> Result<Vec<AssuranceIssue>> {
+    search_issues_with(client, config, token, query, |_, _| true).await
+}
+
+/// Like [`search_issues`], reporting each page as it arrives. The API returns at most 25
+/// issues per request, so this follows every page; once the first page reports the total,
+/// the remaining pages are fetched a few at a time in parallel, in order.
+///
+/// `on_page` receives the issues new in that page and the total, if known. Returning
+/// `false` stops paging (for example when the view that asked has closed).
+pub async fn search_issues_with(
+    client: &Client,
+    config: &Config,
+    token: &Token,
+    query: &IssueQuery,
+    mut on_page: impl FnMut(&[AssuranceIssue], Option<usize>) -> bool,
+) -> Result<Vec<AssuranceIssue>> {
     let url = format!("{}/dna/data/api/v1/assuranceIssues", config.dnac_url);
     let first_limit = query.limit.min(PAGE_LIMIT);
     if first_limit == 0 {
         return Ok(Vec::new());
     }
+    let mut issues: Vec<AssuranceIssue> = Vec::new();
+    // Issues can move between pages while they are read; keep the first copy.
+    let mut seen = std::collections::HashSet::new();
+    // Adds a page and reports it; returns how many issues were new.
+    let mut add = |issues: &mut Vec<AssuranceIssue>,
+                   page: Vec<AssuranceIssue>,
+                   total: Option<usize>|
+     -> Result<usize> {
+        let before = issues.len();
+        issues.extend(
+            page.into_iter()
+                .filter(|i| i.issue_id.as_ref().is_none_or(|id| seen.insert(id.clone()))),
+        );
+        issues.truncate(query.limit);
+        if !on_page(&issues[before..], total) {
+            bail!("Stopped loading issues");
+        }
+        Ok(issues.len() - before)
+    };
+
     let first =
         fetch_issue_page(client, config, token, &url, &query.params(1, first_limit)).await?;
-    let mut issues = first.response;
-    let short = issues.len() < first_limit;
-    match first.page.and_then(|p| p.count) {
+    let total = first.page.and_then(|p| p.count);
+    let short = first.response.len() < first_limit;
+    add(&mut issues, first.response, total)?;
+    match total {
         Some(total) if !short => {
             let wanted = total.min(query.limit);
-            let offsets: Vec<usize> = (issues.len()..wanted).step_by(PAGE_LIMIT).collect();
+            let offsets: Vec<usize> = (first_limit..wanted).step_by(PAGE_LIMIT).collect();
             let mut pages = futures_util::stream::iter(offsets.into_iter().map(|start| {
                 let params = query.params(start + 1, (wanted - start).min(PAGE_LIMIT));
                 let url = &url;
@@ -255,41 +310,32 @@ pub async fn search_issues(
             }))
             .buffered(PARALLEL_PAGES);
             while let Some(page) = pages.next().await {
-                issues.extend(page?.response);
+                add(&mut issues, page?.response, Some(total))?;
             }
         }
         // Without a total, keep reading until a short page, or a page with nothing new
         // (a server that ignores `offset` would otherwise repeat the same page forever).
-        None if !short => loop {
-            if issues.len() >= query.limit {
-                break;
+        None if !short => {
+            let mut offset = first_limit;
+            while issues.len() < query.limit {
+                let page_limit = (query.limit - issues.len()).min(PAGE_LIMIT);
+                let page = fetch_issue_page(
+                    client,
+                    config,
+                    token,
+                    &url,
+                    &query.params(offset + 1, page_limit),
+                )
+                .await?;
+                let received = page.response.len();
+                offset += received;
+                if add(&mut issues, page.response, None)? == 0 || received < page_limit {
+                    break;
+                }
             }
-            let page_limit = (query.limit - issues.len()).min(PAGE_LIMIT);
-            let page = fetch_issue_page(
-                client,
-                config,
-                token,
-                &url,
-                &query.params(issues.len() + 1, page_limit),
-            )
-            .await?;
-            let received = page.response.len();
-            let new = page.response.iter().any(|i| {
-                i.issue_id
-                    .as_ref()
-                    .is_none_or(|id| !issues.iter().any(|seen| seen.issue_id.as_ref() == Some(id)))
-            });
-            issues.extend(page.response);
-            if received < page_limit || !new {
-                break;
-            }
-        },
+        }
         _ => {}
     }
-    // Issues can move between pages while they are read; keep the first copy.
-    let mut seen = std::collections::HashSet::new();
-    issues.retain(|i| i.issue_id.as_ref().is_none_or(|id| seen.insert(id.clone())));
-    issues.truncate(query.limit);
     Ok(issues)
 }
 
@@ -453,6 +499,65 @@ mod tests {
             .unwrap();
         assert_eq!(issues.len(), 25);
         assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn waits_and_retries_rate_limited_pages_and_reports_each_page() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let server = MockServer::start(move |req| {
+            // The second request is throttled once.
+            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                return (429, r#"{"message":"Too many requests"}"#.into());
+            }
+            let offset: usize = req.param("offset").unwrap().parse().unwrap();
+            let issues: Vec<_> = (offset..(offset + 25).min(31))
+                .map(|n| serde_json::json!({"issueId": format!("i{n}")}))
+                .collect();
+            let body = serde_json::json!({"response": issues, "page": {"count": 30}});
+            (200, body.to_string())
+        })
+        .await;
+        let query = IssueQuery {
+            limit: usize::MAX,
+            ..Default::default()
+        };
+        let mut pages = Vec::new();
+        let issues = search_issues_with(
+            &server.client,
+            &server.config,
+            &server.token,
+            &query,
+            |page, total| {
+                pages.push((page.len(), total));
+                true
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(issues.len(), 30);
+        assert_eq!(pages, [(25, Some(30)), (5, Some(30))]);
+        assert_eq!(server.requests().len(), 3);
+
+        // Returning false stops paging after the current page.
+        let server = MockServer::start(|_| {
+            let issues: Vec<_> = (0..25)
+                .map(|n| serde_json::json!({"issueId": format!("i{n}")}))
+                .collect();
+            let body = serde_json::json!({"response": issues, "page": {"count": 500}});
+            (200, body.to_string())
+        })
+        .await;
+        let stopped = search_issues_with(
+            &server.client,
+            &server.config,
+            &server.token,
+            &query,
+            |_, _| false,
+        )
+        .await;
+        assert!(stopped.is_err());
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[tokio::test]

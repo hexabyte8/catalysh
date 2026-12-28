@@ -383,9 +383,16 @@ impl HealthApp {
             start_time: self.issues_since,
             end_time: crate::helpers::utils::current_timestamp(),
         };
+        let tx = loader.tx.clone();
+        let fetcher = self.drill.fetcher(move |panel, reply| {
+            let _ = tx.send(Msg::Drill(panel, reply));
+        });
         for request in requests {
+            let fetcher = fetcher.clone();
             loader.spawn(move |client, config, token| async move {
-                let (panel, reply) = request.fetch(&client, &config, &token, window).await;
+                let (panel, reply) = request
+                    .fetch(&client, &config, &token, window, &fetcher)
+                    .await;
                 Msg::Drill(panel, reply)
             });
         }

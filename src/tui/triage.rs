@@ -80,33 +80,61 @@ pub async fn prepare(
 /// Useful read-only commands for the device type; the first few are preselected.
 pub fn presets(target: &Target) -> (Vec<String>, usize) {
     let ap = &target.name;
+    let owned = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
     let (commands, selected): (Vec<String>, usize) = match target.family.as_str() {
+        // Run on the AP's Catalyst 9800 controller, scoped to this AP where possible.
         "Unified AP" => (
-            vec![
-                format!("show ap name {ap} config general"),
-                format!("show ap name {ap} ethernet statistics"),
-                format!("show ap name {ap} tag info"),
-                format!("show ap name {ap} config dot11 24ghz"),
-                format!("show ap name {ap} config dot11 5ghz"),
-                format!("show ap name {ap} auto-rf dot11 5ghz"),
-            ],
+            [
+                "config general",
+                "ethernet statistics",
+                "tag info",
+                "config dot11 24ghz",
+                "config dot11 5ghz",
+                "config dot11 6ghz",
+                "auto-rf dot11 24ghz",
+                "auto-rf dot11 5ghz",
+                "wlan dot11 24ghz",
+                "wlan dot11 5ghz",
+                "config slot 0",
+                "config slot 1",
+                "inventory",
+                "image",
+            ]
+            .iter()
+            .map(|c| format!("show ap name {ap} {c}"))
+            .chain(owned(&[
+                "show wireless stats ap join summary",
+                "show ap uptime",
+            ]))
+            .collect(),
             3,
         ),
         "Wireless Controller" => (
-            [
+            owned(&[
                 "show version",
                 "show redundancy",
                 "show platform resources",
                 "show ap summary",
                 "show wireless summary",
                 "show logging",
-            ]
-            .map(String::from)
-            .to_vec(),
+                "show wireless client summary",
+                "show wlan summary",
+                "show ap uptime",
+                "show wireless stats ap join summary",
+                "show ap dot11 24ghz summary",
+                "show ap dot11 5ghz summary",
+                "show wireless tag policy summary",
+                "show wireless mobility summary",
+                "show processes cpu sorted",
+                "show processes memory sorted",
+                "show ip interface brief",
+                "show chassis",
+                "show inventory",
+            ]),
             3,
         ),
         "Switches and Hubs" => (
-            [
+            owned(&[
                 "show version",
                 "show processes cpu sorted",
                 "show interfaces status err-disabled",
@@ -116,28 +144,50 @@ pub fn presets(target: &Target) -> (Vec<String>, usize) {
                 "show power inline",
                 "show spanning-tree summary",
                 "show ip interface brief",
-            ]
-            .map(String::from)
-            .to_vec(),
+                "show interfaces status",
+                "show switch",
+                "show inventory",
+                "show cdp neighbors",
+                "show lldp neighbors",
+                "show vlan brief",
+                "show etherchannel summary",
+                "show mac address-table count",
+                "show authentication sessions",
+                "show spanning-tree blockedports",
+                "show processes memory sorted",
+                "show platform resources",
+                "show ip route summary",
+            ]),
             3,
         ),
         "Routers" => (
-            [
+            owned(&[
                 "show version",
                 "show processes cpu sorted",
                 "show ip interface brief",
                 "show logging",
                 "show environment",
                 "show interfaces",
-            ]
-            .map(String::from)
-            .to_vec(),
+                "show inventory",
+                "show processes memory sorted",
+                "show platform resources",
+                "show ip route summary",
+                "show ip bgp summary",
+                "show ip ospf neighbor",
+                "show cdp neighbors",
+                "show lldp neighbors",
+                "show interfaces counters errors",
+            ]),
             3,
         ),
         _ => (
-            ["show version", "show logging", "show ip interface brief"]
-                .map(String::from)
-                .to_vec(),
+            owned(&[
+                "show version",
+                "show logging",
+                "show ip interface brief",
+                "show inventory",
+                "show cdp neighbors",
+            ]),
             1,
         ),
     };

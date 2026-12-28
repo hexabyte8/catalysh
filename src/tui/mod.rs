@@ -5,6 +5,7 @@ pub mod connections;
 mod drilldown;
 pub mod health;
 mod issuedetail;
+mod issuelist;
 pub mod issues;
 mod sitetree;
 mod triage;

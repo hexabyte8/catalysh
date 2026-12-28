@@ -93,8 +93,14 @@ impl MockServer {
                     };
                     let (status, body) = handler(&request);
                     log.lock().unwrap().push(request);
+                    // 429 replies say "retry now" so rate-limit tests do not sleep.
+                    let retry = if status == 429 {
+                        "Retry-After: 0\r\n"
+                    } else {
+                        ""
+                    };
                     let reply = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{retry}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = reader.get_mut().write_all(reply.as_bytes()).await;

@@ -11,15 +11,16 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap},
 };
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::apconfig::{self, ApAction, ApPanel, ApResult, ApTarget};
 use super::common::{centered, scroll_key};
 use super::issuedetail::{self, IssueSort};
+use super::issuelist::{Fetcher, IssueCache, IssueSlot, LiveViews};
 use super::triage::{self, Target, TriageAction, TriagePanel};
 use crate::api::assurance::{
     TimeWindow, format_opt_ms,
-    issues::{AssuranceIssue, IssueQuery, IssueStatus, get_issue, search_issues},
+    issues::{AssuranceIssue, IssueQuery, IssueStatus, get_issue, search_issues_with},
     networkdevices::{AssuranceDevice, MAX_SITE_DEVICES, get_device_metrics, list_site_devices},
     truncate,
 };
@@ -40,6 +41,8 @@ pub enum Request {
     SiteIssues {
         panel: u64,
         site_id: String,
+        /// Skip the cache (the user asked to reload).
+        fresh: bool,
     },
     SiteDevices {
         panel: u64,
@@ -48,9 +51,11 @@ pub enum Request {
     DeviceIssues {
         panel: u64,
         device_id: String,
+        fresh: bool,
     },
     AllIssues {
         panel: u64,
+        fresh: bool,
     },
     IssueDetail {
         panel: u64,
@@ -80,7 +85,12 @@ pub enum Request {
 }
 
 pub enum Reply {
+    /// A complete issue list, or why it could not be loaded.
     Issues(Loaded<Vec<AssuranceIssue>>),
+    /// More issues for a list that is still loading, and the total if known.
+    IssuesPage(Vec<AssuranceIssue>, Option<usize>),
+    /// An issue list reused from the cache, and when it was loaded.
+    CachedIssues(Instant, Vec<AssuranceIssue>),
     Devices(Loaded<Vec<AssuranceDevice>>),
     Issue(Loaded<Box<AssuranceIssue>>),
     Device(Loaded<Box<AssuranceDevice>>),
@@ -97,9 +107,19 @@ impl Request {
         config: &Config,
         token: &Token,
         window: TimeWindow,
+        ctx: &Fetcher,
     ) -> (u64, Reply) {
         let error = |e| format!("{e:#}");
-        let issues = |site: Option<String>, device: Option<String>| async move {
+        let issues = |panel: u64, fresh: bool, site: Option<String>, device: Option<String>| async move {
+            let scope = match (&site, &device) {
+                (Some(id), _) => format!("site:{id}"),
+                (_, Some(id)) => format!("device:{id}"),
+                _ => "all".to_string(),
+            };
+            let key = IssueCache::key(&scope, window);
+            if !fresh && let Some((at, list)) = ctx.cache.get(&key) {
+                return (panel, Reply::CachedIssues(at, list));
+            }
             let query = IssueQuery {
                 window: Some(window),
                 statuses: vec![IssueStatus::Active],
@@ -109,16 +129,33 @@ impl Request {
                 limit: usize::MAX,
                 ..Default::default()
             };
-            Reply::Issues(
-                search_issues(client, config, token, &query)
-                    .await
-                    .map_err(error),
-            )
+            // Show pages as they arrive, and stop once the view is closed so an abandoned
+            // site does not keep using the controller's rate limit.
+            let result = search_issues_with(client, config, token, &query, |page, total| {
+                if !ctx.live.contains(panel) {
+                    return false;
+                }
+                (ctx.notify)(panel, Reply::IssuesPage(page.to_vec(), total));
+                true
+            })
+            .await;
+            if let Ok(list) = &result {
+                ctx.cache.put(key, list.clone());
+            }
+            (panel, Reply::Issues(result.map_err(error)))
         };
         match self {
-            Self::SiteIssues { panel, site_id } => (panel, issues(Some(site_id), None).await),
-            Self::DeviceIssues { panel, device_id } => (panel, issues(None, Some(device_id)).await),
-            Self::AllIssues { panel } => (panel, issues(None, None).await),
+            Self::SiteIssues {
+                panel,
+                site_id,
+                fresh,
+            } => issues(panel, fresh, Some(site_id), None).await,
+            Self::DeviceIssues {
+                panel,
+                device_id,
+                fresh,
+            } => issues(panel, fresh, None, Some(device_id)).await,
+            Self::AllIssues { panel, fresh } => issues(panel, fresh, None, None).await,
             Self::SiteDevices { panel, site_id } => (
                 panel,
                 Reply::Devices(
@@ -220,9 +257,8 @@ pub struct SitePanel {
     site_id: Option<String>,
     title: String,
     pub tab: SiteTab,
-    issues: Option<Loaded<Vec<AssuranceIssue>>>,
+    issues: IssueSlot,
     devices: Option<Loaded<Vec<AssuranceDevice>>>,
-    issue_rows: TableState,
     device_rows: TableState,
 }
 
@@ -231,8 +267,7 @@ pub struct DevicePanel {
     device: Box<AssuranceDevice>,
     lookup: Option<String>,
     detail_status: Option<Loaded<()>>,
-    issues: Option<Loaded<Vec<AssuranceIssue>>>,
-    rows: TableState,
+    issues: IssueSlot,
 }
 
 pub struct IssuePanel {
@@ -247,8 +282,7 @@ pub struct IssuePanel {
 
 pub struct IssueList {
     id: u64,
-    issues: Option<Loaded<Vec<AssuranceIssue>>>,
-    rows: TableState,
+    issues: IssueSlot,
 }
 
 pub enum Panel {
@@ -261,14 +295,23 @@ pub enum Panel {
 }
 
 impl Panel {
+    fn id(&self) -> u64 {
+        match self {
+            Panel::Site(p) => p.id,
+            Panel::Device(p) => p.id,
+            Panel::Issue(p) => p.id,
+            Panel::Issues(p) => p.id,
+            Panel::Triage(p) => p.id,
+            Panel::ApConfig(p) => p.id,
+        }
+    }
+
     fn title(&self) -> String {
         match self {
             Panel::Site(p) => p.title.clone(),
             Panel::Device(p) => p.device.name.clone().unwrap_or_else(|| "Device".into()),
             Panel::Issue(p) => truncate(p.issue.title(), 40),
-            Panel::Issues(p) => count_label("Active issues", &p.issues, usize::MAX)
-                .trim()
-                .to_string(),
+            Panel::Issues(p) => p.issues.label("Active issues").trim().to_string(),
             Panel::Triage(p) => format!("Run commands: {}", p.name),
             Panel::ApConfig(p) => format!("Configure {}", p.name),
         }
@@ -288,35 +331,9 @@ pub struct DrillDown {
     next_id: u64,
     /// Order of every issue list; shared so it survives moving between views.
     sort: IssueSort,
-}
-
-/// Sort a loaded issue list, keeping the same issue selected.
-fn sort_issues(
-    sort: IssueSort,
-    issues: &mut Option<Loaded<Vec<AssuranceIssue>>>,
-    rows: &mut TableState,
-) {
-    let Some(Ok(list)) = issues else { return };
-    let current = rows
-        .selected()
-        .and_then(|i| list.get(i))
-        .and_then(|i| i.issue_id.clone());
-    sort.apply(list);
-    let index = current
-        .and_then(|id| list.iter().position(|i| i.issue_id.as_deref() == Some(&id)))
-        .unwrap_or(0);
-    rows.select((!list.is_empty()).then_some(index));
-}
-
-fn store_issues(
-    sort: IssueSort,
-    slot: &mut Option<Loaded<Vec<AssuranceIssue>>>,
-    rows: &mut TableState,
-    result: Loaded<Vec<AssuranceIssue>>,
-) {
-    *slot = Some(result);
-    rows.select(None);
-    sort_issues(sort, slot, rows);
+    /// Views on screen, so background loads for closed views stop.
+    live: LiveViews,
+    cache: IssueCache,
 }
 
 fn select_first(state: &mut TableState, len: usize) {
@@ -338,19 +355,32 @@ impl DrillDown {
         self.sort = self.sort.next();
         for panel in &mut self.stack {
             match panel {
-                Panel::Site(p) => sort_issues(self.sort, &mut p.issues, &mut p.issue_rows),
-                Panel::Device(p) => sort_issues(self.sort, &mut p.issues, &mut p.rows),
-                Panel::Issues(p) => sort_issues(self.sort, &mut p.issues, &mut p.rows),
+                Panel::Site(p) => p.issues.sort(self.sort),
+                Panel::Device(p) => p.issues.sort(self.sort),
+                Panel::Issues(p) => p.issues.sort(self.sort),
                 _ => {}
             }
         }
     }
 
+    /// Context for running this view stack's requests; `notify` receives partial results.
+    pub fn fetcher(&self, notify: impl Fn(u64, Reply) + Send + Sync + 'static) -> Fetcher {
+        Fetcher {
+            live: self.live.clone(),
+            cache: self.cache.clone(),
+            notify: std::sync::Arc::new(notify),
+        }
+    }
+
+    /// Publish which views are open, so loads for any others stop.
+    fn sync_live(&self) {
+        self.live.set(self.stack.iter().map(Panel::id));
+    }
+
     pub fn open_issues(&mut self) -> Vec<Request> {
         self.stack.push(Panel::Issues(IssueList {
             id: 0,
-            issues: None,
-            rows: TableState::default(),
+            issues: IssueSlot::default(),
         }));
         self.reload()
     }
@@ -394,9 +424,8 @@ impl DrillDown {
             site_id,
             title,
             tab: SiteTab::Health,
-            issues: None,
+            issues: IssueSlot::default(),
             devices: None,
-            issue_rows: TableState::default(),
             device_rows: TableState::default(),
         }));
         self.reload()
@@ -410,23 +439,36 @@ impl DrillDown {
         }
     }
 
-    /// Re-request data for the top view under a new id, so older replies are dropped.
+    /// Load data for the top view, reusing cached issue lists.
     pub fn reload(&mut self) -> Vec<Request> {
+        self.load(false)
+    }
+
+    /// Re-request data for the top view under a new id, so older replies are dropped and
+    /// older loads stop. `fresh` skips the issue cache.
+    fn load(&mut self, fresh: bool) -> Vec<Request> {
         let id = self.new_id();
+        let requests = self.load_top(id, fresh);
+        self.sync_live();
+        requests
+    }
+
+    fn load_top(&mut self, id: u64, fresh: bool) -> Vec<Request> {
         match self.stack.last_mut() {
             Some(Panel::Site(p)) => {
                 p.id = id;
                 let Some(site_id) = p.site_id.clone() else {
-                    p.issues = Some(Err("This site has no id.".into()));
+                    p.issues.fail("This site has no id.");
                     p.devices = Some(Err("This site has no id.".into()));
                     return Vec::new();
                 };
-                p.issues = None;
+                p.issues.start();
                 p.devices = None;
                 vec![
                     Request::SiteIssues {
                         panel: id,
                         site_id: site_id.clone(),
+                        fresh,
                     },
                     Request::SiteDevices { panel: id, site_id },
                 ]
@@ -435,10 +477,11 @@ impl DrillDown {
                 p.id = id;
                 match p.lookup.clone().or_else(|| p.device.id.clone()) {
                     Some(device_id) => {
-                        p.issues = None;
+                        p.issues.start();
                         let mut requests = vec![Request::DeviceIssues {
                             panel: id,
                             device_id: device_id.clone(),
+                            fresh,
                         }];
                         if p.lookup.is_some() {
                             p.detail_status = None;
@@ -450,7 +493,7 @@ impl DrillDown {
                         requests
                     }
                     None => {
-                        p.issues = Some(Err("This device has no id.".into()));
+                        p.issues.fail("This device has no id.");
                         Vec::new()
                     }
                 }
@@ -472,8 +515,8 @@ impl DrillDown {
             }
             Some(Panel::Issues(p)) => {
                 p.id = id;
-                p.issues = None;
-                vec![Request::AllIssues { panel: id }]
+                p.issues.start();
+                vec![Request::AllIssues { panel: id, fresh }]
             }
             Some(Panel::Triage(p)) => {
                 p.id = id;
@@ -497,27 +540,35 @@ impl DrillDown {
 
     /// Deliver a finished request to the view that asked for it, if it is still open.
     pub fn apply(&mut self, panel: u64, reply: Reply) {
-        let Some(view) = self.stack.iter_mut().find(|v| match v {
-            Panel::Site(p) => p.id == panel,
-            Panel::Device(p) => p.id == panel,
-            Panel::Issue(p) => p.id == panel,
-            Panel::Issues(p) => p.id == panel,
-            Panel::Triage(p) => p.id == panel,
-            Panel::ApConfig(p) => p.id == panel,
-        }) else {
+        let Some(view) = self.stack.iter_mut().find(|v| v.id() == panel) else {
             return;
         };
         let sort = self.sort;
-        match (view, reply) {
-            (Panel::Site(p), Reply::Issues(result)) => {
-                store_issues(sort, &mut p.issues, &mut p.issue_rows, result);
+        let issues = match &mut *view {
+            Panel::Site(p) => Some(&mut p.issues),
+            Panel::Device(p) => Some(&mut p.issues),
+            Panel::Issues(p) => Some(&mut p.issues),
+            _ => None,
+        };
+        if let Some(slot) = issues {
+            match reply {
+                Reply::Issues(result) => return slot.finish(sort, result, None),
+                Reply::IssuesPage(page, total) => return slot.page(sort, page, total),
+                Reply::CachedIssues(at, list) => return slot.finish(sort, Ok(list), Some(at)),
+                other => return self.apply_other(panel, other),
             }
+        }
+        self.apply_other(panel, reply);
+    }
+
+    fn apply_other(&mut self, panel: u64, reply: Reply) {
+        let Some(view) = self.stack.iter_mut().find(|v| v.id() == panel) else {
+            return;
+        };
+        match (view, reply) {
             (Panel::Site(p), Reply::Devices(result)) => {
                 select_first(&mut p.device_rows, result.as_ref().map_or(0, Vec::len));
                 p.devices = Some(result);
-            }
-            (Panel::Device(p), Reply::Issues(result)) => {
-                store_issues(sort, &mut p.issues, &mut p.rows, result);
             }
             (Panel::Device(p), Reply::Device(result)) => {
                 p.detail_status = Some(result.map(|d| p.device = d));
@@ -525,9 +576,6 @@ impl DrillDown {
             (Panel::Issue(p), Reply::Issue(result)) => {
                 p.detail = Some(result);
                 p.notice = None;
-            }
-            (Panel::Issues(p), Reply::Issues(result)) => {
-                store_issues(sort, &mut p.issues, &mut p.rows, result);
             }
             (Panel::Triage(p), Reply::TriageTarget(target)) => p.set_target(target),
             (Panel::Triage(p), Reply::Output(output)) => p.set_output(output),
@@ -548,9 +596,12 @@ impl DrillDown {
         match top {
             Panel::Site(p) => {
                 let (state, len) = match p.tab {
-                    SiteTab::Issues => (&mut p.issue_rows, loaded_len(&p.issues)),
+                    SiteTab::Issues => {
+                        let len = p.issues.len();
+                        (&mut p.issues.rows, len)
+                    }
                     SiteTab::Devices => (&mut p.device_rows, loaded_len(&p.devices)),
-                    SiteTab::Health => (&mut p.issue_rows, 0),
+                    SiteTab::Health => (&mut p.issues.rows, 0),
                 };
                 match code {
                     KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => p.tab = p.tab.step(1),
@@ -567,7 +618,7 @@ impl DrillDown {
                     KeyCode::End => move_row(state, len, isize::MAX),
                     KeyCode::Enter => match p.tab {
                         SiteTab::Issues => {
-                            open = selected(&p.issues, &p.issue_rows).map(issue_panel);
+                            open = p.issues.selected().map(issue_panel);
                         }
                         SiteTab::Devices => {
                             open = selected(&p.devices, &p.device_rows).map(|d| {
@@ -576,8 +627,7 @@ impl DrillDown {
                                     device: Box::new(d.clone()),
                                     lookup: None,
                                     detail_status: None,
-                                    issues: None,
-                                    rows: TableState::default(),
+                                    issues: IssueSlot::default(),
                                 })
                             });
                         }
@@ -587,13 +637,14 @@ impl DrillDown {
                 }
             }
             Panel::Device(p) => {
-                let len = loaded_len(&p.issues);
+                let len = p.issues.len();
+                let rows = &mut p.issues.rows;
                 match code {
-                    KeyCode::Up | KeyCode::Char('k') => move_row(&mut p.rows, len, -1),
-                    KeyCode::Down | KeyCode::Char('j') => move_row(&mut p.rows, len, 1),
-                    KeyCode::PageUp => move_row(&mut p.rows, len, -10),
-                    KeyCode::PageDown => move_row(&mut p.rows, len, 10),
-                    KeyCode::Enter => open = selected(&p.issues, &p.rows).map(issue_panel),
+                    KeyCode::Up | KeyCode::Char('k') => move_row(rows, len, -1),
+                    KeyCode::Down | KeyCode::Char('j') => move_row(rows, len, 1),
+                    KeyCode::PageUp => move_row(rows, len, -10),
+                    KeyCode::PageDown => move_row(rows, len, 10),
+                    KeyCode::Enter => open = p.issues.selected().map(issue_panel),
                     KeyCode::Char('s') => resort = true,
                     KeyCode::Char('t') => {
                         open = p
@@ -659,15 +710,16 @@ impl DrillDown {
                 _ => return self.common_key(code),
             },
             Panel::Issues(p) => {
-                let len = loaded_len(&p.issues);
+                let len = p.issues.len();
+                let rows = &mut p.issues.rows;
                 match code {
-                    KeyCode::Up | KeyCode::Char('k') => move_row(&mut p.rows, len, -1),
-                    KeyCode::Down | KeyCode::Char('j') => move_row(&mut p.rows, len, 1),
-                    KeyCode::PageUp => move_row(&mut p.rows, len, -10),
-                    KeyCode::PageDown => move_row(&mut p.rows, len, 10),
-                    KeyCode::Home => move_row(&mut p.rows, len, isize::MIN),
-                    KeyCode::End => move_row(&mut p.rows, len, isize::MAX),
-                    KeyCode::Enter => open = selected(&p.issues, &p.rows).map(issue_panel),
+                    KeyCode::Up | KeyCode::Char('k') => move_row(rows, len, -1),
+                    KeyCode::Down | KeyCode::Char('j') => move_row(rows, len, 1),
+                    KeyCode::PageUp => move_row(rows, len, -10),
+                    KeyCode::PageDown => move_row(rows, len, 10),
+                    KeyCode::Home => move_row(rows, len, isize::MIN),
+                    KeyCode::End => move_row(rows, len, isize::MAX),
+                    KeyCode::Enter => open = p.issues.selected().map(issue_panel),
                     KeyCode::Char('s') => resort = true,
                     _ => return self.common_key(code),
                 }
@@ -711,13 +763,14 @@ impl DrillDown {
 
     fn pop(&mut self) -> Outcome {
         self.stack.pop();
+        self.sync_live();
         Outcome::Handled(Vec::new())
     }
 
     fn common_key(&mut self, code: KeyCode) -> Outcome {
         match code {
             KeyCode::Esc | KeyCode::Backspace => self.pop(),
-            KeyCode::Char('r') => Outcome::Handled(self.reload()),
+            KeyCode::Char('r') => Outcome::Handled(self.load(true)),
             _ => Outcome::Ignored,
         }
     }
@@ -787,10 +840,8 @@ impl DrillDown {
                 )
             }
             Panel::Issues(p) => {
-                match list_status(&p.issues, "No active issues in this time range.") {
-                    Some(status) => frame.render_widget(Paragraph::new(status), body),
-                    None => render_issue_table(frame, body, &p.issues, &mut p.rows),
-                }
+                p.issues
+                    .render(frame, body, None, "No active issues in this time range.");
                 format!("↑↓: select | Enter: issue details | {sort} | r: reload | q: quit")
             }
             Panel::Triage(p) => {
@@ -843,8 +894,7 @@ fn linked_device(id: &str) -> Panel {
         }),
         lookup: Some(id.into()),
         detail_status: None,
-        issues: None,
-        rows: TableState::default(),
+        issues: IssueSlot::default(),
     })
 }
 
@@ -899,7 +949,7 @@ fn heading(text: impl Into<String>) -> Line<'static> {
     ))
 }
 
-fn priority_color(priority: Option<&str>) -> Color {
+pub(super) fn priority_color(priority: Option<&str>) -> Color {
     match priority.unwrap_or_default().to_ascii_uppercase().as_str() {
         "P1" => Color::Red,
         "P2" => Color::LightRed,
@@ -926,7 +976,7 @@ fn score_text(score: Option<f64>) -> String {
 }
 
 /// The last `n` levels of a site hierarchy, e.g. `Building 1/Floor 2`.
-fn short_site(hierarchy: Option<&str>, n: usize) -> String {
+pub(super) fn short_site(hierarchy: Option<&str>, n: usize) -> String {
     let parts: Vec<&str> = hierarchy.unwrap_or_default().split('/').collect();
     parts[parts.len().saturating_sub(n)..].join("/")
 }
@@ -953,7 +1003,7 @@ fn count_label<T>(name: &str, data: &Option<Loaded<Vec<T>>>, cap: usize) -> Stri
     }
 }
 
-fn highlight() -> Style {
+pub(super) fn highlight() -> Style {
     Style::default()
         .bg(Color::DarkGray)
         .add_modifier(Modifier::BOLD)
@@ -966,7 +1016,7 @@ fn render_site(frame: &mut Frame, area: Rect, p: &mut SitePanel, health: Vec<Lin
         .split(area);
     let titles = vec![
         Line::from(" Health "),
-        Line::from(count_label("Issues", &p.issues, usize::MAX)),
+        Line::from(p.issues.label("Issues")),
         Line::from(count_label("Devices", &p.devices, MAX_SITE_DEVICES)),
     ];
     frame.render_widget(
@@ -983,57 +1033,17 @@ fn render_site(frame: &mut Frame, area: Rect, p: &mut SitePanel, health: Vec<Lin
     let body = rows[1];
     match p.tab {
         SiteTab::Health => frame.render_widget(Paragraph::new(health), body),
-        SiteTab::Issues => {
-            let scope = "Active issues at this site and the sites below it.";
-            match list_status(&p.issues, "No active issues in this time range.") {
-                Some(status) => {
-                    frame.render_widget(Paragraph::new(vec![Line::from(dim(scope)), status]), body)
-                }
-                None => render_issue_table(frame, body, &p.issues, &mut p.issue_rows),
-            }
-        }
+        SiteTab::Issues => p.issues.render(
+            frame,
+            body,
+            Some("Active issues at this site and the sites below it."),
+            "No active issues in this time range.",
+        ),
         SiteTab::Devices => match list_status(&p.devices, "No network devices assigned here.") {
             Some(status) => frame.render_widget(Paragraph::new(status), body),
             None => render_device_table(frame, body, p),
         },
     }
-}
-
-fn render_issue_table(
-    frame: &mut Frame,
-    area: Rect,
-    issues: &Option<Loaded<Vec<AssuranceIssue>>>,
-    state: &mut TableState,
-) {
-    let Some(Ok(issues)) = issues else { return };
-    let rows = issues.iter().map(|i| {
-        let pri = i.priority.as_deref();
-        Row::new(vec![
-            Cell::from(pri.unwrap_or("—").to_string())
-                .style(Style::default().fg(priority_color(pri))),
-            Cell::from(i.title().to_string()),
-            Cell::from(i.category.clone().unwrap_or_default()),
-            Cell::from(short_site(i.site_hierarchy.as_deref(), 2)),
-            Cell::from(format_opt_ms(i.most_recent_occurred_time)),
-        ])
-    });
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(4),
-            Constraint::Min(30),
-            Constraint::Length(14),
-            Constraint::Length(24),
-            Constraint::Length(19),
-        ],
-    )
-    .header(
-        Row::new(["Pri", "Issue", "Category", "Site", "Last seen"])
-            .style(Style::default().add_modifier(Modifier::BOLD)),
-    )
-    .row_highlight_style(highlight())
-    .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, area, state);
 }
 
 fn render_device_table(frame: &mut Frame, area: Rect, p: &mut SitePanel) {
@@ -1261,17 +1271,11 @@ fn render_device(frame: &mut Frame, area: Rect, p: &mut DevicePanel) {
         .split(area);
     frame.render_widget(Paragraph::new(lines), rows[0]);
     frame.render_widget(
-        Paragraph::new(heading(
-            count_label("Active issues", &p.issues, usize::MAX)
-                .trim()
-                .to_string(),
-        )),
+        Paragraph::new(heading(p.issues.label("Active issues").trim().to_string())),
         rows[1],
     );
-    match list_status(&p.issues, "No active issues for this device.") {
-        Some(status) => frame.render_widget(Paragraph::new(status), rows[2]),
-        None => render_issue_table(frame, rows[2], &p.issues, &mut p.rows),
-    }
+    p.issues
+        .render(frame, rows[2], None, "No active issues for this device.");
 }
 
 fn issue_lines(issue: &AssuranceIssue, raw: bool) -> Vec<Line<'static>> {
@@ -1424,12 +1428,64 @@ mod tests {
         window: TimeWindow,
         requests: Vec<Request>,
     ) {
+        let fetcher = drill.fetcher(|_, _| {});
         for request in requests {
             let (panel, reply) = request
-                .fetch(&server.client, &server.config, &server.token, window)
+                .fetch(
+                    &server.client,
+                    &server.config,
+                    &server.token,
+                    window,
+                    &fetcher,
+                )
                 .await;
             drill.apply(panel, reply);
         }
+    }
+
+    #[tokio::test]
+    async fn stops_loading_closed_sites_and_reuses_recent_issue_lists() {
+        let server = MockServer::start(|req| match req.path.as_str() {
+            "/dna/data/api/v1/assuranceIssues" => {
+                let issues: Vec<_> = (0..25)
+                    .map(|n| json!({"issueId": format!("{n}-{}", req.param("offset").unwrap())}))
+                    .collect();
+                (
+                    200,
+                    json!({"response": issues, "page": {"count": 100}}).to_string(),
+                )
+            }
+            _ => (200, json!({"response": []}).to_string()),
+        })
+        .await;
+        let window = TimeWindow::last_hours(24);
+        let issue_calls = |server: &MockServer| {
+            by_path(&server.requests())
+                .get("/dna/data/api/v1/assuranceIssues")
+                .map_or(0, Vec::len)
+        };
+
+        // Leaving the site before its issues load stops the load after the first page.
+        let mut drill = DrillDown::default();
+        let requests = drill.open_site("k".into(), Some("site-1".into()), "Site".into());
+        drill.handle_key(KeyCode::Esc);
+        apply(&mut drill, &server, window, requests).await;
+        assert_eq!(issue_calls(&server), 1);
+
+        // A finished load is reused when the site is opened again; `r` fetches it fresh.
+        let requests = drill.open_site("k".into(), Some("site-1".into()), "Site".into());
+        apply(&mut drill, &server, window, requests).await;
+        assert_eq!(issue_calls(&server), 5);
+        assert_eq!(drill.site().unwrap().issues.len(), 100);
+        drill.handle_key(KeyCode::Esc);
+        let requests = drill.open_site("k".into(), Some("site-1".into()), "Site".into());
+        apply(&mut drill, &server, window, requests).await;
+        assert_eq!(issue_calls(&server), 5);
+        assert_eq!(drill.site().unwrap().issues.len(), 100);
+        assert!(drill.site().unwrap().issues.label("Issues").contains("100"));
+        let requests = press(&mut drill, KeyCode::Char('r'));
+        apply(&mut drill, &server, window, requests).await;
+        assert_eq!(issue_calls(&server), 9);
     }
 
     fn press(drill: &mut DrillDown, key: KeyCode) -> Vec<Request> {
@@ -1571,7 +1627,7 @@ mod tests {
         let requests = issues.open_issues();
         apply(&mut issues, &server, WINDOW, requests).await;
         assert!(
-            matches!(issues.stack.last(), Some(Panel::Issues(p)) if p.rows.selected() == Some(0))
+            matches!(issues.stack.last(), Some(Panel::Issues(p)) if p.issues.rows.selected() == Some(0))
         );
 
         let requests = by_path(&server.requests());
@@ -1697,7 +1753,7 @@ mod tests {
             .unwrap()
         };
         let mut drill = DrillDown::default();
-        let Request::AllIssues { panel } = drill.open_issues().remove(0) else {
+        let Request::AllIssues { panel, .. } = drill.open_issues().remove(0) else {
             panic!("expected issue list request")
         };
         drill.apply(
@@ -1710,11 +1766,14 @@ mod tests {
         );
         let order = |drill: &DrillDown| match drill.stack.last() {
             Some(Panel::Issues(p)) => {
-                let issues = p.issues.as_ref().unwrap().as_ref().unwrap();
+                let issues = p.issues.items();
                 let ids: Vec<_> = issues.iter().map(|i| i.issue_id.clone().unwrap()).collect();
                 (
                     ids,
-                    issues[p.rows.selected().unwrap()].issue_id.clone().unwrap(),
+                    issues[p.issues.rows.selected().unwrap()]
+                        .issue_id
+                        .clone()
+                        .unwrap(),
                 )
             }
             _ => panic!("issue list closed"),
@@ -1750,7 +1809,7 @@ mod tests {
         let ids: Vec<u64> = requests
             .iter()
             .map(|r| match r {
-                Request::SiteIssues { panel, site_id }
+                Request::SiteIssues { panel, site_id, .. }
                 | Request::SiteDevices { panel, site_id } => {
                     assert_eq!(site_id, "site-1");
                     *panel
@@ -1762,7 +1821,7 @@ mod tests {
 
         // A reply for an older request is ignored.
         drill.apply(ids[0] + 100, Reply::Issues(Ok(vec![issue("stale")])));
-        assert!(drill.site().unwrap().issues.is_none());
+        assert!(drill.site().unwrap().issues.len() == 0);
 
         let device: AssuranceDevice =
             serde_json::from_value(serde_json::json!({"id": "dev-1", "name": "sw1"})).unwrap();
@@ -1775,7 +1834,11 @@ mod tests {
             panic!("enter ignored")
         };
         let panel = match requests.as_slice() {
-            [Request::DeviceIssues { panel, device_id }] if device_id == "dev-1" => *panel,
+            [
+                Request::DeviceIssues {
+                    panel, device_id, ..
+                },
+            ] if device_id == "dev-1" => *panel,
             _ => panic!("expected one device issue request"),
         };
         drill.apply(panel, Reply::Issues(Ok(vec![issue("c")])));
