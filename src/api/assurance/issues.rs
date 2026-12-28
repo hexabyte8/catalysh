@@ -1,11 +1,12 @@
 // src/api/assurance/issues.rs
 // Assurance issues with suggested actions, plus resolve/ignore lifecycle actions.
 
-use super::{DataResponse, PagedResponse, TimeWindow};
+use super::{DataResponse, TimeWindow};
 use crate::api::authentication::auth::Token;
 use crate::app::config::Config;
 use crate::helpers::http;
 use anyhow::Result;
+use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -190,6 +191,44 @@ impl IssueQuery {
     }
 }
 
+#[derive(Deserialize)]
+struct IssuePageInfo {
+    count: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct IssuePage {
+    #[serde(default, deserialize_with = "super::null_default")]
+    response: Vec<AssuranceIssue>,
+    page: Option<IssuePageInfo>,
+}
+
+/// Pages fetched at once after the first page reports the total.
+const PARALLEL_PAGES: usize = 4;
+
+async fn fetch_issue_page(
+    client: &Client,
+    config: &Config,
+    token: &Token,
+    url: &str,
+    params: &[(&'static str, String)],
+) -> Result<IssuePage> {
+    let mut delay = std::time::Duration::from_millis(500);
+    for _ in 0..3 {
+        match http::get_authenticated_with_query(client, config, token, url, params).await {
+            Err(e) if format!("{e}").contains("429") => {
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+            result => return result,
+        }
+    }
+    http::get_authenticated_with_query(client, config, token, url, params).await
+}
+
+/// Issues matching `query`, newest first, up to `query.limit`. The API returns at most
+/// 25 issues per request, so this follows every page; once the first page reports the
+/// total, the remaining pages are fetched a few at a time in parallel.
 pub async fn search_issues(
     client: &Client,
     config: &Config,
@@ -197,18 +236,54 @@ pub async fn search_issues(
     query: &IssueQuery,
 ) -> Result<Vec<AssuranceIssue>> {
     let url = format!("{}/dna/data/api/v1/assuranceIssues", config.dnac_url);
-    let mut issues = Vec::new();
-    while issues.len() < query.limit {
-        let page_limit = (query.limit - issues.len()).min(PAGE_LIMIT);
-        let params = query.params(issues.len() + 1, page_limit);
-        let page: PagedResponse<AssuranceIssue> =
-            http::get_authenticated_with_query(client, config, token, &url, &params).await?;
-        let received = page.response.len();
-        issues.extend(page.response);
-        if received < page_limit {
-            break;
-        }
+    let first_limit = query.limit.min(PAGE_LIMIT);
+    if first_limit == 0 {
+        return Ok(Vec::new());
     }
+    let first =
+        fetch_issue_page(client, config, token, &url, &query.params(1, first_limit)).await?;
+    let mut issues = first.response;
+    let short = issues.len() < first_limit;
+    match first.page.and_then(|p| p.count) {
+        Some(total) if !short => {
+            let wanted = total.min(query.limit);
+            let offsets: Vec<usize> = (issues.len()..wanted).step_by(PAGE_LIMIT).collect();
+            let mut pages = futures_util::stream::iter(offsets.into_iter().map(|start| {
+                let params = query.params(start + 1, (wanted - start).min(PAGE_LIMIT));
+                let url = &url;
+                async move { fetch_issue_page(client, config, token, url, &params).await }
+            }))
+            .buffered(PARALLEL_PAGES);
+            while let Some(page) = pages.next().await {
+                issues.extend(page?.response);
+            }
+        }
+        // Without a total, keep reading until a short page.
+        None if !short => loop {
+            if issues.len() >= query.limit {
+                break;
+            }
+            let page_limit = (query.limit - issues.len()).min(PAGE_LIMIT);
+            let page = fetch_issue_page(
+                client,
+                config,
+                token,
+                &url,
+                &query.params(issues.len() + 1, page_limit),
+            )
+            .await?;
+            let received = page.response.len();
+            issues.extend(page.response);
+            if received < page_limit {
+                break;
+            }
+        },
+        _ => {}
+    }
+    // Issues can move between pages while they are read; keep the first copy.
+    let mut seen = std::collections::HashSet::new();
+    issues.retain(|i| i.issue_id.as_ref().is_none_or(|id| seen.insert(id.clone())));
+    issues.truncate(query.limit);
     Ok(issues)
 }
 
@@ -289,10 +364,11 @@ mod tests {
     async fn maps_filters_to_documented_values_and_pages_by_25() {
         let server = MockServer::start(|req| {
             let limit: usize = req.param("limit").unwrap().parse().unwrap();
-            let issues: Vec<_> = (0..limit)
-                .map(|_| {
+            let offset: usize = req.param("offset").unwrap().parse().unwrap();
+            let issues: Vec<_> = (offset..offset + limit)
+                .map(|n| {
                     serde_json::json!({
-                        "issueId": "i",
+                        "issueId": format!("i{n}"),
                         "suggestedActions": null,
                         "additionalAttributes": [{"key": "managementIpAddr", "value": "10.0.0.1"}]
                     })
@@ -333,6 +409,51 @@ mod tests {
         assert_eq!(
             (requests[1].param("offset"), requests[1].param("limit")),
             (Some("26"), Some("5"))
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_every_page_the_reported_total_allows() {
+        let server = MockServer::start(|req| {
+            let offset: usize = req.param("offset").unwrap().parse().unwrap();
+            let limit: usize = req.param("limit").unwrap().parse().unwrap();
+            // Issue 25 shows up again on the second page, as if a new issue arrived.
+            let start = if offset == 26 { offset - 1 } else { offset };
+            let issues: Vec<_> = (start..(start + limit).min(61))
+                .map(|n| serde_json::json!({"issueId": format!("i{n}")}))
+                .collect();
+            let body = serde_json::json!({"response": issues, "page": {"count": 60}});
+            (200, body.to_string())
+        })
+        .await;
+        let query = IssueQuery {
+            limit: 5000,
+            ..Default::default()
+        };
+        let issues = search_issues(&server.client, &server.config, &server.token, &query)
+            .await
+            .unwrap();
+        let ids: Vec<_> = issues.iter().map(|i| i.issue_id.clone().unwrap()).collect();
+        assert_eq!(ids.len(), 59);
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            59
+        );
+        assert_eq!((ids[0].as_str(), ids[58].as_str()), ("i1", "i60"));
+        let mut pages: Vec<_> = server
+            .requests()
+            .iter()
+            .map(|r| {
+                (
+                    r.param("offset").unwrap().to_string(),
+                    r.param("limit").unwrap().to_string(),
+                )
+            })
+            .collect();
+        pages.sort();
+        assert_eq!(
+            pages,
+            [("1", "25"), ("26", "25"), ("51", "10")].map(|(o, l)| (o.to_string(), l.to_string()))
         );
     }
 

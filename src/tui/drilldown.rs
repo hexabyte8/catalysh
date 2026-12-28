@@ -36,7 +36,7 @@ use reqwest::Client;
 pub type Loaded<T> = std::result::Result<T, String>;
 
 /// Most issues fetched for one site or device.
-pub const ISSUE_LIMIT: usize = 100;
+pub const ISSUE_LIMIT: usize = 5000;
 
 /// Background work a view needs; the dashboard runs it and replies with `Loaded`.
 pub enum Request {
@@ -268,7 +268,9 @@ impl Panel {
             Panel::Site(p) => p.title.clone(),
             Panel::Device(p) => p.device.name.clone().unwrap_or_else(|| "Device".into()),
             Panel::Issue(p) => truncate(p.issue.title(), 40),
-            Panel::Issues(_) => "Active issues".into(),
+            Panel::Issues(p) => count_label("Active issues", &p.issues, ISSUE_LIMIT)
+                .trim()
+                .to_string(),
             Panel::Triage(p) => format!("Run commands: {}", p.name),
             Panel::ApConfig(p) => format!("Configure {}", p.name),
         }
