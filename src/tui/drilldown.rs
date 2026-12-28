@@ -334,6 +334,8 @@ pub struct DrillDown {
     /// Views on screen, so background loads for closed views stop.
     live: LiveViews,
     cache: IssueCache,
+    /// Time range of the issue lists, shown in the title.
+    pub range_label: String,
 }
 
 fn select_first(state: &mut TableState, len: usize) {
@@ -789,8 +791,13 @@ impl DrillDown {
         let width = if frame.area().width < 130 { 98 } else { 80 };
         let area = centered(frame.area(), width, 90);
         frame.render_widget(Clear, area);
+        let title = if self.range_label.is_empty() {
+            format!(" {breadcrumb} ")
+        } else {
+            format!(" {breadcrumb} · issues {} ", self.range_label)
+        };
         let block = Block::default()
-            .title(format!(" {breadcrumb} "))
+            .title(title)
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Cyan));
         let inner = block.inner(area);
@@ -825,7 +832,7 @@ impl DrillDown {
                     ""
                 };
                 format!(
-                    "↑↓: select | Enter: issue | {sort} | t: run commands{configure} | r: reload | Esc: back"
+                    "↑↓: select | Enter: issue | {sort} | t: run commands{configure} | w: time range | r: reload | Esc: back"
                 )
             }
             Panel::Issue(p) => {
@@ -842,7 +849,9 @@ impl DrillDown {
             Panel::Issues(p) => {
                 p.issues
                     .render(frame, body, None, "No active issues in this time range.");
-                format!("↑↓: select | Enter: issue details | {sort} | r: reload | q: quit")
+                format!(
+                    "↑↓: select | Enter: issue details | {sort} | w: time range | r: reload | q: quit"
+                )
             }
             Panel::Triage(p) => {
                 p.render(frame, body);

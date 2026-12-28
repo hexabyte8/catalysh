@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -26,6 +26,7 @@ use tokio::runtime::Runtime;
 use super::common::{Series, TerminalSession, latest_token, render_chart};
 use super::drilldown::{DrillDown, Outcome, Reply, Request};
 use super::sitetree::SiteTree;
+use super::timerange::{PickerAction, Range, RangePicker};
 use crate::api::assurance::{
     MAX_WINDOW_HOURS, TimeWindow, TrendPoint, format_bytes, null_default, trends, value_as_f64,
 };
@@ -34,54 +35,9 @@ use crate::api::sites::hierarchy::{self, SUMMARY_PAGE, SiteHealthSummary, SiteNo
 use crate::app::config::Config;
 use crate::helpers::{command_utils::CommandContext, http};
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum TimeRange {
-    H3,
-    H24,
-    D7,
-    D30,
-}
-
-impl TimeRange {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::H3 => "3h",
-            Self::H24 => "24h",
-            Self::D7 => "7d",
-            Self::D30 => "30d",
-        }
-    }
-
-    fn hours(&self) -> u32 {
-        match self {
-            Self::H3 => 3,
-            Self::H24 => 24,
-            Self::D7 => 7 * 24,
-            Self::D30 => 30 * 24,
-        }
-    }
-
-    fn millis_ago(&self) -> u64 {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        now.saturating_sub(self.hours() as u64 * 3_600_000)
-    }
-
-    fn all() -> [Self; 4] {
-        [Self::H3, Self::H24, Self::D7, Self::D30]
-    }
-
-    fn tab_index(&self) -> usize {
-        Self::all().iter().position(|r| r == self).unwrap_or(0)
-    }
-
-    fn next(&self) -> Self {
-        let all = Self::all();
-        all[(self.tab_index() + 1) % all.len()]
-    }
-}
+/// Tab cycles these; `w` opens a picker for other ranges.
+const PRESETS: [u32; 4] = [3, 24, 168, 720];
+const MAX_HOURS: u32 = 720;
 
 type Loaded<T> = std::result::Result<T, String>;
 
@@ -179,7 +135,8 @@ fn client_band(detail: ScoreDetail) -> ClientBand {
 }
 
 pub struct HealthApp {
-    pub time_range: TimeRange,
+    pub range: Range,
+    picker: Option<RangePicker>,
     generation: u64,
     /// Overview requests (clients, sites, two trends) still running.
     pending: usize,
@@ -206,8 +163,8 @@ pub struct HealthApp {
     health_pending: usize,
     pub health_error: Option<String>,
     pub window: TimeWindow,
-    /// Start of the issue-count window for site health (the selected range).
-    issues_since: u64,
+    /// Issue-count window for site health and drill-downs (the whole selected range).
+    issues_window: TimeWindow,
     pub device_trend: Loaded<Vec<TrendPoint>>,
     pub issue_trend: Loaded<Vec<TrendPoint>>,
 }
@@ -215,7 +172,8 @@ pub struct HealthApp {
 impl HealthApp {
     fn new() -> Self {
         Self {
-            time_range: TimeRange::H3,
+            range: Range::Last(3),
+            picker: None,
             generation: 0,
             pending: 0,
             client_total: None,
@@ -235,7 +193,7 @@ impl HealthApp {
             health_pending: 0,
             health_error: None,
             window: TimeWindow::last_hours(1),
-            issues_since: 0,
+            issues_window: TimeWindow::last_hours(1),
             device_trend: Ok(Vec::new()),
             issue_trend: Ok(Vec::new()),
         }
@@ -243,6 +201,16 @@ impl HealthApp {
 
     fn loading(&self) -> bool {
         self.pending > 0 || self.health_pending > 0
+    }
+
+    fn set_range(&mut self, range: Range, loader: &Loader) {
+        self.range = range;
+        self.refresh(loader);
+        // Open drill-down views reload for the new window.
+        if self.drill.is_open() {
+            let requests = self.drill.reload();
+            self.spawn_drill(loader, requests);
+        }
     }
 
     fn refresh(&mut self, loader: &Loader) {
@@ -254,12 +222,15 @@ impl HealthApp {
         self.health_error = None;
 
         // Assurance trend APIs reject ranges over 7 days, so the 30d view charts the last 7 days.
-        let end_time = crate::helpers::utils::current_timestamp();
-        let start = self.time_range.millis_ago();
-        self.issues_since = start;
+        let full = self.range.window();
+        self.drill.range_label = self.range.describe();
+        self.issues_window = full;
         self.window = TimeWindow {
-            start_time: start.max(end_time.saturating_sub(MAX_WINDOW_HOURS as u64 * 3_600_000)),
-            end_time,
+            start_time: full.start_time.max(
+                full.end_time
+                    .saturating_sub(MAX_WINDOW_HOURS as u64 * 3_600_000),
+            ),
+            end_time: full.end_time,
         };
         let window = self.window;
 
@@ -379,9 +350,10 @@ impl HealthApp {
 
     fn spawn_drill(&self, loader: &Loader, requests: Vec<Request>) {
         // Issues use the dashboard range so the list matches the site's issue counts.
-        let window = TimeWindow {
-            start_time: self.issues_since,
-            end_time: crate::helpers::utils::current_timestamp(),
+        let window = if self.range.is_live() {
+            self.range.window()
+        } else {
+            self.issues_window
         };
         let tx = loader.tx.clone();
         let fetcher = self.drill.fetcher(move |panel, reply| {
@@ -461,9 +433,9 @@ impl HealthApp {
             let ids = chunk.to_vec();
             self.health_requested.extend(ids.iter().cloned());
             self.health_pending += 1;
-            let (generation, since) = (self.generation, self.issues_since);
+            let (generation, window) = (self.generation, self.issues_window);
             loader.spawn(move |client, config, token| async move {
-                let result = hierarchy::get_site_summaries(&client, &config, &token, &ids, since)
+                let result = hierarchy::get_site_summaries(&client, &config, &token, &ids, window)
                     .await
                     .map_err(describe);
                 Msg::Health(generation, ids, result)
@@ -557,10 +529,24 @@ fn run_app(
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                return Ok(());
+            }
+            if let Some(picker) = &mut app.picker {
+                match picker.handle_key(key.code) {
+                    PickerAction::Open => {}
+                    PickerAction::Cancel => app.picker = None,
+                    PickerAction::Apply(range) => {
+                        app.picker = None;
+                        app.set_range(range, loader);
+                    }
+                }
+                continue;
+            }
             match key.code {
                 KeyCode::Char('q') if !app.drill.captures_text() => return Ok(()),
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    return Ok(());
+                KeyCode::Char('w') if !app.drill.captures_text() => {
+                    app.picker = Some(RangePicker::new(app.range, &PRESETS, MAX_HOURS));
                 }
                 _ if app.drill.is_open() => {
                     if let Outcome::Handled(requests) = app.drill.handle_key(key.code) {
@@ -579,8 +565,14 @@ fn run_app(
                 KeyCode::End => app.move_selection(isize::MAX),
                 KeyCode::Char('r') => app.refresh(loader),
                 KeyCode::Tab => {
-                    app.time_range = app.time_range.next();
-                    app.refresh(loader);
+                    let next = match app.range {
+                        Range::Last(h) => PRESETS
+                            .iter()
+                            .position(|p| *p == h)
+                            .map_or(0, |i| (i + 1) % PRESETS.len()),
+                        Range::Between { .. } => 0,
+                    };
+                    app.set_range(Range::Last(PRESETS[next]), loader);
                 }
                 _ => {}
             }
@@ -588,7 +580,7 @@ fn run_app(
     }
 }
 
-const KEYS: &str = "Tab: time range | ↑↓: select | Space: expand/collapse | ←→: collapse/expand | Enter: site issues & devices | r: refresh | q: quit";
+const KEYS: &str = "Tab/w: time range | ↑↓: select | Space: expand/collapse | ←→: collapse/expand | Enter: site issues & devices | r: refresh | q: quit";
 
 fn ui(frame: &mut Frame, app: &mut HealthApp) {
     let areas = Layout::default()
@@ -608,18 +600,26 @@ fn ui(frame: &mut Frame, app: &mut HealthApp) {
     );
     frame.render_widget(title, areas[0]);
 
+    let mut labels: Vec<String> = PRESETS.iter().map(|h| Range::Last(*h).label()).collect();
+    let selected = match app.range {
+        Range::Last(h) if PRESETS.contains(&h) => PRESETS.iter().position(|p| *p == h),
+        other => {
+            labels.push(other.label());
+            Some(labels.len() - 1)
+        }
+    };
     let tabs = Tabs::new(
-        TimeRange::all()
+        labels
             .into_iter()
-            .map(|range| Line::from(Span::raw(format!(" {} ", range.label()))))
+            .map(|label| Line::from(Span::raw(format!(" {label} "))))
             .collect::<Vec<_>>(),
     )
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Range (trend charts and site issue counts)"),
+            .title("Range (trend charts and site issue counts) | w: pick dates"),
     )
-    .select(app.time_range.tab_index())
+    .select(selected)
     .highlight_style(
         Style::default()
             .fg(Color::Yellow)
@@ -667,6 +667,9 @@ fn ui(frame: &mut Frame, app: &mut HealthApp) {
             .unwrap_or_default();
         app.drill.render(frame, health);
     }
+    if let Some(picker) = &app.picker {
+        picker.render(frame);
+    }
 }
 
 fn render_trends(frame: &mut Frame, area: Rect, app: &HealthApp) {
@@ -707,7 +710,7 @@ fn render_trends(frame: &mut Frame, area: Rect, app: &HealthApp) {
         })
     };
 
-    let limited = app.time_range.hours() > MAX_WINDOW_HOURS;
+    let limited = app.range.hours() > MAX_WINDOW_HOURS as f64;
     let title = |name: &str| {
         if limited {
             format!("{name} (last 7d, API limit)")
@@ -922,7 +925,7 @@ fn render_site_health(frame: &mut Frame, area: Rect, app: &mut HealthApp) {
         "Devices ok".to_string(),
         "Clients".to_string(),
         "Client count".to_string(),
-        format!("Issues {}", app.time_range.label()),
+        format!("Issues {}", app.range.label()),
     ])
     .style(
         Style::default()
@@ -1085,7 +1088,7 @@ fn site_detail_lines(app: &HealthApp, index: usize) -> Vec<Line<'static>> {
             "{} · {} direct sub-sites · latest health, issues in the last {}",
             site.kind().to_lowercase(),
             app.sites.child_count(index),
-            app.time_range.label()
+            app.range.label()
         ))),
         Line::raw(""),
     ];
@@ -1225,7 +1228,7 @@ fn site_detail_lines(app: &HealthApp, index: usize) -> Vec<Line<'static>> {
     };
     lines.extend([
         Line::raw(""),
-        section(&format!("Active issues (last {})", app.time_range.label())),
+        section(&format!("Active issues (last {})", app.range.label())),
         Line::from(vec![
             Span::raw("  "),
             priority("P1", h.p1_issue_count, Color::Red),

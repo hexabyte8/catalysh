@@ -17,16 +17,21 @@ use ratatui::{
 use tokio::{runtime::Runtime, task::JoinHandle};
 
 use super::common::{Series, TerminalSession, centered, latest_token, render_chart, scroll_key};
+use super::eventdetail;
+use super::timerange::{PickerAction, Range, RangePicker};
 use crate::api::assurance::{
     TimeWindow,
     clients::{MAX_USER_DEVICES, find_user_devices, is_username, pick_user_device},
     clienttrace::{ClientTrace, collect_client_trace},
     events::{AssuranceEvent, get_event},
-    format_ms, format_number, format_opt_ms, truncate,
+    format_ms, format_number, truncate,
 };
 use crate::helpers::{assurance_print::event_result, command_utils::CommandContext, http};
 
 const EVENT_LIMIT: usize = 100;
+/// Assurance keeps client events for 7 days.
+const MAX_HOURS: u32 = 168;
+const PRESETS: [u32; 3] = [3, 24, 168];
 
 /// One of the devices being watched; a username can have several.
 struct Device {
@@ -40,18 +45,20 @@ struct App {
     username: Option<String>,
     devices: Vec<Device>,
     device: usize,
-    hours: u32,
+    range: Range,
     refresh: Option<Duration>,
     trace: Option<std::result::Result<ClientTrace, String>>,
     fetched_at: Option<Instant>,
     events: TableState,
     detail: Option<EventDetail>,
+    picker: Option<RangePicker>,
 }
 
 struct EventDetail {
     summary: AssuranceEvent,
     full: Option<Result<AssuranceEvent>>,
     scroll: u16,
+    raw: bool,
 }
 
 impl App {
@@ -128,7 +135,7 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
     };
     ensure!(!devices.is_empty(), "No devices found for '{selector}'");
 
-    let spawn_fetch = |index: usize, selector: String| -> Fetch {
+    let spawn_fetch = |index: usize, selector: String, range: Range| -> Fetch {
         let (client, config, token) =
             (client.clone(), ctx.config.clone(), latest_token(&ctx.token));
         runtime.spawn(async move {
@@ -137,7 +144,7 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
                 &config,
                 &token,
                 &selector,
-                TimeWindow::last_hours(hours),
+                range.window(),
                 EVENT_LIMIT,
             )
             .await;
@@ -146,8 +153,9 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
     };
 
     // Fail fast on an unknown client before taking over the terminal.
+    let range = Range::Last(hours.clamp(1, MAX_HOURS));
     let first = runtime
-        .block_on(spawn_fetch(0, devices[0].mac.clone()))?
+        .block_on(spawn_fetch(0, devices[0].mac.clone(), range))?
         .1?;
 
     let mut app = App {
@@ -155,12 +163,13 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
         username,
         devices,
         device: 0,
-        hours,
+        range,
         refresh: (refresh_secs > 0).then(|| Duration::from_secs(refresh_secs)),
         trace: Some(Ok(first)),
         fetched_at: Some(Instant::now()),
         events: TableState::default(),
         detail: None,
+        picker: None,
     };
     app.move_selection(0);
 
@@ -183,10 +192,15 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
             }
         }
         if pending.is_none()
+            && app.range.is_live()
             && let (Some(every), Some(at)) = (app.refresh, app.fetched_at)
             && at.elapsed() >= every
         {
-            pending = Some(spawn_fetch(app.device, app.devices[app.device].mac.clone()));
+            pending = Some(spawn_fetch(
+                app.device,
+                app.devices[app.device].mac.clone(),
+                app.range,
+            ));
         }
 
         session.terminal.draw(|frame| {
@@ -194,16 +208,46 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
             if let Some(detail) = &app.detail {
                 draw_event_detail(frame, detail);
             }
+            if let Some(picker) = &app.picker {
+                picker.render(frame);
+            }
         })?;
 
         if event::poll(Duration::from_millis(150))?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                return Ok(());
+            }
+            if let Some(picker) = &mut app.picker {
+                match picker.handle_key(key.code) {
+                    PickerAction::Open => {}
+                    PickerAction::Cancel => app.picker = None,
+                    PickerAction::Apply(range) => {
+                        app.picker = None;
+                        app.range = range;
+                        app.trace = None;
+                        app.events.select(None);
+                        if let Some(old) = pending.take() {
+                            old.abort();
+                        }
+                        pending = Some(spawn_fetch(
+                            app.device,
+                            app.devices[app.device].mac.clone(),
+                            app.range,
+                        ));
+                    }
+                }
+                continue;
+            }
             match key.code {
                 KeyCode::Char('q') => return Ok(()),
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    return Ok(());
+                KeyCode::Char('a') if app.detail.is_some() => {
+                    if let Some(detail) = &mut app.detail {
+                        detail.raw = !detail.raw;
+                        detail.scroll = 0;
+                    }
                 }
                 code if app.detail.is_some() => {
                     if matches!(code, KeyCode::Esc | KeyCode::Enter) {
@@ -217,7 +261,14 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
                 }
                 KeyCode::Esc => return Ok(()),
                 KeyCode::Char('r') if pending.is_none() => {
-                    pending = Some(spawn_fetch(app.device, app.devices[app.device].mac.clone()));
+                    pending = Some(spawn_fetch(
+                        app.device,
+                        app.devices[app.device].mac.clone(),
+                        app.range,
+                    ));
+                }
+                KeyCode::Char('w') => {
+                    app.picker = Some(RangePicker::new(app.range, &PRESETS, MAX_HOURS));
                 }
                 KeyCode::Tab | KeyCode::BackTab if app.devices.len() > 1 => {
                     let n = app.devices.len();
@@ -231,7 +282,11 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
                     if let Some(old) = pending.take() {
                         old.abort();
                     }
-                    pending = Some(spawn_fetch(app.device, app.devices[app.device].mac.clone()));
+                    pending = Some(spawn_fetch(
+                        app.device,
+                        app.devices[app.device].mac.clone(),
+                        app.range,
+                    ));
                 }
                 KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
                 KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
@@ -250,6 +305,7 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
                             summary: summary.clone(),
                             full: None,
                             scroll: 0,
+                            raw: false,
                         });
                     }
                 }
@@ -353,11 +409,12 @@ fn draw(frame: &mut Frame, app: &mut App, loading: bool) {
     } else {
         let auto = app
             .refresh
+            .filter(|_| app.range.is_live())
             .map(|d| format!(" (auto every {}s)", d.as_secs()))
             .unwrap_or_default();
         format!(
-            "Last {}h, {age}{auto} | ↑↓ select event | Enter: details{} | r: refresh | q: quit",
-            app.hours,
+            "{}, {age}{auto} | ↑↓ select event | Enter: details | w: time range{} | r: refresh | q: quit",
+            app.range.describe(),
             if app.devices.len() > 1 {
                 " | Tab: device"
             } else {
@@ -378,31 +435,34 @@ fn draw_event_detail(frame: &mut Frame, detail: &EventDetail) {
         _ => &detail.summary,
     };
     let status = match &detail.full {
-        Some(Ok(_)) => String::new(),
-        Some(Err(e)) => format!("Could not load full event: {e:#}\nShowing timeline data.\n"),
+        Some(Ok(_)) => None,
+        Some(Err(e)) => Some(format!(
+            "Could not load full event: {e:#}. Showing timeline data."
+        )),
         None if detail.summary.id.as_deref().is_none_or(str::is_empty) => {
-            "No event ID returned; showing timeline data.\n".into()
+            Some("No event ID returned; showing timeline data.".into())
         }
-        None => "Loading full event; showing timeline data.\n".into(),
+        None => Some("Loading full event; showing timeline data…".into()),
     };
-    let mut fields = serde_json::to_value(event).unwrap_or_default();
-    if let Some(fields) = fields.as_object_mut() {
-        fields.retain(|_, value| !value.is_null());
-    }
-    let text = format!(
-        "{status}{}  {}\nResult: {}  |  Where: {}\n\n{}",
-        format_opt_ms(event.timestamp),
-        event.name.as_deref().unwrap_or("Event"),
-        event_result(event),
-        event.location(),
-        serde_json::to_string_pretty(&fields).unwrap_or_default()
+    let mut lines: Vec<Line> = status
+        .map(|s| Line::styled(s, Style::default().fg(Color::DarkGray)))
+        .into_iter()
+        .collect();
+    lines.extend(eventdetail::lines(event, detail.raw));
+    let title = format!(
+        " Event details | PgUp/PgDn: scroll | a: {} | Esc: back ",
+        if detail.raw {
+            "formatted"
+        } else {
+            "all attributes"
+        }
     );
     frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(text)
+        Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((detail.scroll, 0))
-            .block(Block::bordered().title(" Event details | PgUp/PgDn: scroll | Esc: back ")),
+            .block(Block::bordered().title(title)),
         area,
     );
 }

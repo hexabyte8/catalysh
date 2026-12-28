@@ -151,8 +151,9 @@ fn hidden(key: &str) -> bool {
 
 /// Turn a camelCase attribute name into a label: `connectedWlcIp` -> `Connected WLC IP`.
 pub fn humanize_key(key: &str) -> String {
-    const ACRONYMS: [&str; 10] = [
-        "ap", "ip", "mac", "wlc", "os", "ssid", "vlan", "rssi", "snr", "id",
+    const ACRONYMS: [&str; 19] = [
+        "ap", "ip", "mac", "wlc", "os", "ssid", "vlan", "rssi", "snr", "id", "dhcp", "udn", "duid",
+        "wlan", "rf", "poe", "aaa", "ipv4", "ipv6",
     ];
     let mut words: Vec<String> = Vec::new();
     let chars: Vec<char> = key.trim_start_matches('_').chars().collect();
@@ -174,7 +175,9 @@ pub fn humanize_key(key: &str) -> String {
         .enumerate()
         .map(|(i, w)| {
             let lower = w.to_ascii_lowercase();
-            if ACRONYMS.contains(&lower.as_str()) {
+            if let Some(version) = lower.strip_prefix("ipv") {
+                format!("IPv{version}")
+            } else if ACRONYMS.contains(&lower.as_str()) {
                 lower.to_ascii_uppercase()
             } else if i == 0 {
                 let mut c = lower.chars();

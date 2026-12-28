@@ -127,11 +127,12 @@ pub async fn get_site_summaries(
     config: &Config,
     token: &Token,
     ids: &[String],
-    issues_since: u64,
+    window: crate::api::assurance::TimeWindow,
 ) -> Result<Vec<SiteHealthSummary>> {
     let url = format!("{}/dna/data/api/v1/siteHealthSummaries", config.dnac_url);
     let mut params = vec![
-        ("startTime", issues_since.to_string()),
+        ("startTime", window.start_time.to_string()),
+        ("endTime", window.end_time.to_string()),
         ("limit", SUMMARY_PAGE.to_string()),
         ("offset", "1".to_string()),
         ("view", "network".to_string()),
@@ -189,9 +190,14 @@ mod tests {
         })
         .await;
         let ids = vec!["b1".to_string(), "f2".to_string()];
-        let summaries = get_site_summaries(&server.client, &server.config, &server.token, &ids, 5)
-            .await
-            .unwrap();
+        let window = crate::api::assurance::TimeWindow {
+            start_time: 5,
+            end_time: 9,
+        };
+        let summaries =
+            get_site_summaries(&server.client, &server.config, &server.token, &ids, window)
+                .await
+                .unwrap();
         assert_eq!(summaries[0].client_count, Some(12.0));
         assert_eq!(summaries[0].network_device_good_health_percentage, None);
         let request = &server.requests()[0];
@@ -199,5 +205,6 @@ mod tests {
         assert_eq!(request.params("id"), ["b1", "f2"]);
         assert_eq!(request.params("view"), ["network", "client", "issue"]);
         assert_eq!(request.param("startTime"), Some("5"));
+        assert_eq!(request.param("endTime"), Some("9"));
     }
 }

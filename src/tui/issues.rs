@@ -1,4 +1,4 @@
-use std::{sync::mpsc::channel, time::Duration};
+use std::{cell::Cell, sync::mpsc::channel, time::Duration};
 
 use anyhow::{Result, ensure};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -7,17 +7,21 @@ use tokio::runtime::Runtime;
 use super::{
     common::{TerminalSession, latest_token},
     drilldown::{DrillDown, Outcome, Request},
+    timerange::{PickerAction, Range, RangePicker},
 };
-use crate::{
-    api::assurance::TimeWindow,
-    helpers::{command_utils::CommandContext, http, resolver},
-};
+use crate::helpers::{command_utils::CommandContext, http, resolver};
+
+const PRESETS: [u32; 4] = [3, 24, 168, 720];
+const MAX_HOURS: u32 = 720;
 
 pub fn launch(hours: u32, device: Option<&str>) -> Result<()> {
     let runtime = Runtime::new()?;
     let ctx = runtime.block_on(CommandContext::new())?;
     let client = http::build_client(&ctx.config)?;
     let mut drill = DrillDown::default();
+    let range = Cell::new(Range::Last(hours.clamp(1, MAX_HOURS)));
+    drill.range_label = range.get().describe();
+    let mut picker: Option<RangePicker> = None;
     let requests = match device {
         Some(device) => {
             let device = device.trim();
@@ -38,7 +42,7 @@ pub fn launch(hours: u32, device: Option<&str>) -> Result<()> {
         let _ = notify.send((panel, reply));
     });
     let spawn = |requests: Vec<Request>| {
-        let window = TimeWindow::last_hours(hours);
+        let window = range.get().window();
         for request in requests {
             let (tx, client, config, token, fetcher) = (
                 tx.clone(),
@@ -61,17 +65,41 @@ pub fn launch(hours: u32, device: Option<&str>) -> Result<()> {
         for (panel, reply) in rx.try_iter() {
             drill.apply(panel, reply);
         }
-        session
-            .terminal
-            .draw(|frame| drill.render(frame, Vec::new()))?;
+        session.terminal.draw(|frame| {
+            drill.render(frame, Vec::new());
+            if let Some(picker) = &picker {
+                picker.render(frame);
+            }
+        })?;
         if event::poll(Duration::from_millis(150))?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
-            if (key.code == KeyCode::Char('q') && !drill.captures_text())
-                || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
-            {
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
                 return Ok(());
+            }
+            if let Some(open) = &mut picker {
+                match open.handle_key(key.code) {
+                    PickerAction::Open => {}
+                    PickerAction::Cancel => picker = None,
+                    PickerAction::Apply(new) => {
+                        picker = None;
+                        range.set(new);
+                        drill.range_label = new.describe();
+                        spawn(drill.reload());
+                    }
+                }
+                continue;
+            }
+            if !drill.captures_text() {
+                match key.code {
+                    KeyCode::Char('q') => return Ok(()),
+                    KeyCode::Char('w') => {
+                        picker = Some(RangePicker::new(range.get(), &PRESETS, MAX_HOURS));
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             if let Outcome::Handled(requests) = drill.handle_key(key.code) {
                 if !drill.is_open() {
