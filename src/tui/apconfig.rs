@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use super::common::scroll_key;
 use super::drilldown::Loaded;
+use crate::api::assurance::normalize_mac;
 use crate::api::{
     authentication::auth::Token,
     devices::getdevicelist::get_device_by_id,
@@ -32,7 +33,7 @@ struct Field {
     help: &'static str,
 }
 
-const FIELDS: [Field; 17] = [
+const FIELDS: [Field; 18] = [
     Field {
         label: "Hostname",
         help: "New AP hostname (1-32 characters, no spaces)",
@@ -101,7 +102,13 @@ const FIELDS: [Field; 17] = [
         label: "XOR radio",
         help: "band=2.4|5|6 plus any radio setting: admin= role= channel= width= power= antenna= gain= cable= loss=",
     },
+    Field {
+        label: "Also apply to",
+        help: "Optional: more AP ethernet MACs, comma-separated, to get the same settings (hostname applies only to this AP)",
+    },
 ];
+/// Index of the batch field listing other APs.
+const ALSO_APPLY: usize = 17;
 const RADIO_HELP: &str = "Space-separated: admin=on|off role=auto|serving|monitor channel=global|N \
     width=20|40|80|160|320 power=global|1-8 antenna=NAME|other gain=0-20 cable=NAME|other loss=dBi";
 /// Catalyst Center radioType and radioBand for each radio field, in field order.
@@ -288,7 +295,24 @@ impl Form {
         if !v[0].is_empty() && Some(v[0]) != current_name {
             ap["apNameNew"] = json!(hostname("Hostname", v[0])?);
         }
-        let mut payload = json!({"apList": [ap], "radioConfigurations": []});
+        let mut aps = vec![ap];
+        let mut seen = HashSet::from([
+            normalize_mac(ethernet_mac).unwrap_or_else(|| ethernet_mac.to_ascii_uppercase())
+        ]);
+        for entry in v[ALSO_APPLY]
+            .split(',')
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            let mac = normalize_mac(entry)
+                .with_context(|| format!("Also apply to: {entry:?} is not an AP ethernet MAC."))?;
+            ensure!(
+                seen.insert(mac.clone()),
+                "Also apply to: {mac} is listed more than once (or is this AP)."
+            );
+            aps.push(json!({"macAddress": mac}));
+        }
+        let mut payload = json!({"apList": aps, "radioConfigurations": []});
         if !v[1].is_empty() {
             payload["configureAdminStatus"] = json!(true);
             payload["adminStatus"] = json!(on_off(label(1), v[1])?);
@@ -641,7 +665,7 @@ impl ApPanel {
                 "Tab/↑↓: field | type a new value (blank = unchanged) | Enter: review | Esc: back"
             }
             (Some(Ok(_)), Stage::Review(_)) => {
-                "F8: apply to the AP | PgUp/PgDn: scroll | Esc: edit"
+                "F8: apply to the listed APs | PgUp/PgDn: scroll | Esc: edit"
             }
             (Some(Ok(_)), Stage::Submitting) => "Waiting for Catalyst Center...",
             _ => "r: reload current settings | Esc: back | q: quit",
@@ -728,11 +752,12 @@ impl ApPanel {
                 return;
             }
             Stage::Review(payload) => {
+                let count = payload["apList"].as_array().map_or(1, Vec::len);
                 let mut lines = vec![
                     Line::styled(ap, Style::default().add_modifier(Modifier::BOLD)),
-                    Line::raw(
-                        "Review the Configure Access Points request. Only the settings below change.",
-                    ),
+                    Line::raw(format!(
+                        "Review the Configure Access Points request for {count} AP(s). Only the settings below change.",
+                    )),
                     Line::raw(""),
                 ];
                 lines.extend(
@@ -838,6 +863,22 @@ mod tests {
             (vec![(13, "band=5")], "unknown setting"),
             (vec![(14, "channel")], "expected key=value"),
             (vec![(16, "band=7")], "band must be"),
+            (
+                vec![(ALSO_APPLY, "00:11:22:33:44:55")],
+                "at least one setting",
+            ),
+            (
+                vec![(4, "on"), (ALSO_APPLY, "not-a-mac")],
+                "not an AP ethernet MAC",
+            ),
+            (
+                vec![(4, "on"), (ALSO_APPLY, "aabb.ccdd.eeff")],
+                "more than once",
+            ),
+            (
+                vec![(4, "on"), (ALSO_APPLY, "0011.2233.4455, 00-11-22-33-44-55")],
+                "more than once",
+            ),
         ] {
             let error = format!(
                 "{:#}",
@@ -909,6 +950,26 @@ mod tests {
              "configureRadioRoleAssignment": true, "radioRoleAssignment": "serving"}
         ]);
         assert_eq!(payload, expected);
+    }
+
+    #[test]
+    fn applies_the_same_settings_to_additional_aps_in_one_request() {
+        let payload = form(&[
+            (0, "AP-NEW"),
+            (4, "off"),
+            (ALSO_APPLY, "0011.2233.4455, 66-77-88-99-aa-bb"),
+        ])
+        .payload("aa:bb:cc:dd:ee:ff", Some("AP-1"))
+        .unwrap();
+        assert_eq!(
+            payload["apList"],
+            json!([
+                {"macAddress": "aa:bb:cc:dd:ee:ff", "apName": "AP-1", "apNameNew": "AP-NEW"},
+                {"macAddress": "00:11:22:33:44:55"},
+                {"macAddress": "66:77:88:99:AA:BB"}
+            ])
+        );
+        assert_eq!(payload["ledStatus"], false);
     }
 
     #[tokio::test]
