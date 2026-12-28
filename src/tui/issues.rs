@@ -27,11 +27,11 @@ pub fn launch(hours: u32, device: Option<&str>) -> Result<()> {
             } else {
                 runtime.block_on(resolver::resolve_device_id(&ctx.config, &ctx.token, device))?
             };
-            drill.open_triage(id)
+            drill.open_device(&id)
         }
         None => drill.open_issues(),
     };
-    let mut session = TerminalSession::start(if device.is_some() { "triage" } else { "issues" })?;
+    let mut session = TerminalSession::start(if device.is_some() { "device" } else { "issues" })?;
     let (tx, rx) = channel();
     let spawn = |requests: Vec<Request>| {
         let window = TimeWindow::last_hours(hours);
@@ -59,7 +59,7 @@ pub fn launch(hours: u32, device: Option<&str>) -> Result<()> {
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
-            if key.code == KeyCode::Char('q')
+            if (key.code == KeyCode::Char('q') && !drill.captures_text())
                 || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
             {
                 return Ok(());

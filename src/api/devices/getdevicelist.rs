@@ -89,3 +89,42 @@ pub async fn get_all_devices(config: &Config, token: &Token) -> Result<Vec<AllDe
 
     Ok(all_devices)
 }
+
+#[derive(Deserialize)]
+struct DeviceResponse {
+    response: AllDevices,
+}
+
+/// Inventory record for one device by UUID.
+pub async fn get_device_by_id(
+    client: &reqwest::Client,
+    config: &Config,
+    token: &Token,
+    id: &str,
+) -> Result<AllDevices> {
+    let url = format!(
+        "{}/dna/intent/api/v1/network-device/{}",
+        config.dnac_url, id
+    );
+    let found: DeviceResponse = http::get_authenticated(client, config, token, &url).await?;
+    Ok(found.response)
+}
+
+/// Inventory record for the device with this management IP, if any.
+pub async fn find_device_by_ip(
+    client: &reqwest::Client,
+    config: &Config,
+    token: &Token,
+    ip: &str,
+) -> Result<Option<AllDevices>> {
+    let url = format!("{}/dna/intent/api/v1/network-device", config.dnac_url);
+    let found: DevicesResponse = http::get_authenticated_with_query(
+        client,
+        config,
+        token,
+        &url,
+        &[("managementIpAddress", ip)],
+    )
+    .await?;
+    Ok(found.response.into_iter().next())
+}

@@ -1,8 +1,10 @@
+mod apconfig;
 pub mod client;
 mod common;
 pub mod connections;
 mod drilldown;
 pub mod health;
+mod issuedetail;
 pub mod issues;
 mod sitetree;
-pub mod workflows;
+mod triage;

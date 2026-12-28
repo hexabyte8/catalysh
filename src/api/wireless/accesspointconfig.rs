@@ -144,3 +144,32 @@ pub async fn configure_access_points(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| anyhow!("Configure Access Points did not return a task ID"))
 }
+
+/// Current AP settings (name, mode, LEDs, controllers, radios) by AP ethernet MAC.
+pub async fn get_ap_configuration(
+    client: &reqwest::Client,
+    config: &Config,
+    token: &Token,
+    ethernet_mac: &str,
+) -> Result<serde_json::Value> {
+    let url = format!(
+        "{}/dna/intent/api/v1/wireless/accesspoint-configuration/summary",
+        config.dnac_url
+    );
+    let found: serde_json::Value =
+        http::get_authenticated_with_query(client, config, token, &url, &[("key", ethernet_mac)])
+            .await?;
+    // Releases differ on whether the summary is wrapped in `response` or a list.
+    let found = match found.get("response") {
+        Some(inner) => inner.clone(),
+        None => found,
+    };
+    let found = match found {
+        serde_json::Value::Array(mut items) if !items.is_empty() => items.swap_remove(0),
+        other => other,
+    };
+    if !found.is_object() {
+        return Err(anyhow!("No AP configuration returned for {ethernet_mac}"));
+    }
+    Ok(found)
+}

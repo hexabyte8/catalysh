@@ -11,17 +11,26 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap},
 };
 
+use std::time::Duration;
+
+use super::apconfig::{self, ApAction, ApPanel, ApResult, ApTarget};
 use super::common::{centered, scroll_key};
+use super::issuedetail::{self, IssueSort};
+use super::triage::{self, Target, TriageAction, TriagePanel};
 use crate::api::assurance::{
-    TimeWindow, display_value, format_opt_ms,
+    TimeWindow, format_opt_ms,
     issues::{AssuranceIssue, IssueQuery, IssueStatus, get_issue, search_issues},
-    networkdevices::{
-        AssuranceDevice, InterfaceStats, MAX_SITE_DEVICES, get_device_metrics, get_interface_stats,
-        list_site_devices,
-    },
+    networkdevices::{AssuranceDevice, MAX_SITE_DEVICES, get_device_metrics, list_site_devices},
     truncate,
 };
+use crate::api::commandrunner::{CommandOutput, run_read_commands};
 use crate::{api::authentication::auth::Token, app::config::Config};
+use serde_json::Value;
+
+/// How often and how long to follow Command Runner and AP configuration tasks.
+const TASK_POLL: Duration = Duration::from_secs(3);
+const COMMAND_WAIT: Duration = Duration::from_secs(180);
+const AP_TASK_WAIT: Duration = Duration::from_secs(120);
 use reqwest::Client;
 
 pub type Loaded<T> = std::result::Result<T, String>;
@@ -31,13 +40,46 @@ pub const ISSUE_LIMIT: usize = 100;
 
 /// Background work a view needs; the dashboard runs it and replies with `Loaded`.
 pub enum Request {
-    SiteIssues { panel: u64, site_id: String },
-    SiteDevices { panel: u64, site_id: String },
-    DeviceIssues { panel: u64, device_id: String },
-    AllIssues { panel: u64 },
-    IssueDetail { panel: u64, issue_id: String },
-    DeviceDetail { panel: u64, device_id: String },
-    Triage { panel: u64, device_id: String },
+    SiteIssues {
+        panel: u64,
+        site_id: String,
+    },
+    SiteDevices {
+        panel: u64,
+        site_id: String,
+    },
+    DeviceIssues {
+        panel: u64,
+        device_id: String,
+    },
+    AllIssues {
+        panel: u64,
+    },
+    IssueDetail {
+        panel: u64,
+        issue_id: String,
+    },
+    DeviceDetail {
+        panel: u64,
+        device_id: String,
+    },
+    ApLoad {
+        panel: u64,
+        device_id: String,
+    },
+    ApSubmit {
+        panel: u64,
+        payload: Value,
+    },
+    TriagePrepare {
+        panel: u64,
+        device_id: String,
+    },
+    RunCommands {
+        panel: u64,
+        runner_id: String,
+        commands: Vec<String>,
+    },
 }
 
 pub enum Reply {
@@ -45,12 +87,10 @@ pub enum Reply {
     Devices(Loaded<Vec<AssuranceDevice>>),
     Issue(Loaded<Box<AssuranceIssue>>),
     Device(Loaded<Box<AssuranceDevice>>),
-    Triage(Box<TriageData>),
-}
-
-pub struct TriageData {
-    device: Loaded<AssuranceDevice>,
-    interfaces: Loaded<Vec<InterfaceStats>>,
+    ApTarget(Loaded<Box<ApTarget>>),
+    ApResult(Box<ApResult>),
+    TriageTarget(Loaded<Target>),
+    Output(Loaded<Vec<CommandOutput>>),
 }
 
 impl Request {
@@ -107,19 +147,50 @@ impl Request {
                         .map_err(error),
                 ),
             ),
-            Self::Triage { panel, device_id } => {
-                let (device, interfaces) = tokio::join!(
-                    get_device_metrics(client, config, token, &device_id),
-                    get_interface_stats(client, config, token, &device_id)
-                );
-                (
-                    panel,
-                    Reply::Triage(Box::new(TriageData {
-                        device: device.map_err(error),
-                        interfaces: interfaces.map_err(error),
-                    })),
-                )
-            }
+            Self::ApLoad { panel, device_id } => (
+                panel,
+                Reply::ApTarget(
+                    apconfig::load_target(client, config, token, &device_id)
+                        .await
+                        .map(Box::new)
+                        .map_err(error),
+                ),
+            ),
+            Self::ApSubmit { panel, payload } => (
+                panel,
+                Reply::ApResult(Box::new(
+                    apconfig::submit(client, config, token, &payload, TASK_POLL, AP_TASK_WAIT)
+                        .await,
+                )),
+            ),
+            Self::TriagePrepare { panel, device_id } => (
+                panel,
+                Reply::TriageTarget(
+                    triage::prepare(client, config, token, &device_id)
+                        .await
+                        .map_err(error),
+                ),
+            ),
+            Self::RunCommands {
+                panel,
+                runner_id,
+                commands,
+            } => (
+                panel,
+                Reply::Output(
+                    run_read_commands(
+                        client,
+                        config,
+                        token,
+                        &runner_id,
+                        &commands,
+                        TASK_POLL,
+                        COMMAND_WAIT,
+                    )
+                    .await
+                    .map_err(error),
+                ),
+            ),
         }
     }
 }
@@ -171,6 +242,8 @@ pub struct IssuePanel {
     issue: Box<AssuranceIssue>,
     detail: Option<Loaded<Box<AssuranceIssue>>>,
     notice: Option<&'static str>,
+    /// Show every attribute under its Catalyst Center key instead of the labelled view.
+    raw: bool,
     scroll: u16,
 }
 
@@ -180,19 +253,13 @@ pub struct IssueList {
     rows: TableState,
 }
 
-pub struct TriagePanel {
-    id: u64,
-    device_id: String,
-    data: Option<Box<TriageData>>,
-    scroll: u16,
-}
-
 pub enum Panel {
     Site(SitePanel),
     Device(DevicePanel),
     Issue(IssuePanel),
     Issues(IssueList),
-    Triage(TriagePanel),
+    Triage(Box<TriagePanel>),
+    ApConfig(Box<ApPanel>),
 }
 
 impl Panel {
@@ -202,7 +269,8 @@ impl Panel {
             Panel::Device(p) => p.device.name.clone().unwrap_or_else(|| "Device".into()),
             Panel::Issue(p) => truncate(p.issue.title(), 40),
             Panel::Issues(_) => "Active issues".into(),
-            Panel::Triage(p) => format!("Read-only triage: {}", p.device_id),
+            Panel::Triage(p) => format!("Run commands: {}", p.name),
+            Panel::ApConfig(p) => format!("Configure {}", p.name),
         }
     }
 }
@@ -218,6 +286,37 @@ pub enum Outcome {
 pub struct DrillDown {
     pub stack: Vec<Panel>,
     next_id: u64,
+    /// Order of every issue list; shared so it survives moving between views.
+    sort: IssueSort,
+}
+
+/// Sort a loaded issue list, keeping the same issue selected.
+fn sort_issues(
+    sort: IssueSort,
+    issues: &mut Option<Loaded<Vec<AssuranceIssue>>>,
+    rows: &mut TableState,
+) {
+    let Some(Ok(list)) = issues else { return };
+    let current = rows
+        .selected()
+        .and_then(|i| list.get(i))
+        .and_then(|i| i.issue_id.clone());
+    sort.apply(list);
+    let index = current
+        .and_then(|id| list.iter().position(|i| i.issue_id.as_deref() == Some(&id)))
+        .unwrap_or(0);
+    rows.select((!list.is_empty()).then_some(index));
+}
+
+fn store_issues(
+    sort: IssueSort,
+    slot: &mut Option<Loaded<Vec<AssuranceIssue>>>,
+    rows: &mut TableState,
+    result: Loaded<Vec<AssuranceIssue>>,
+) {
+    *slot = Some(result);
+    rows.select(None);
+    sort_issues(sort, slot, rows);
 }
 
 fn select_first(state: &mut TableState, len: usize) {
@@ -235,6 +334,18 @@ fn move_row(state: &mut TableState, len: usize, delta: isize) {
 }
 
 impl DrillDown {
+    fn cycle_sort(&mut self) {
+        self.sort = self.sort.next();
+        for panel in &mut self.stack {
+            match panel {
+                Panel::Site(p) => sort_issues(self.sort, &mut p.issues, &mut p.issue_rows),
+                Panel::Device(p) => sort_issues(self.sort, &mut p.issues, &mut p.rows),
+                Panel::Issues(p) => sort_issues(self.sort, &mut p.issues, &mut p.rows),
+                _ => {}
+            }
+        }
+    }
+
     pub fn open_issues(&mut self) -> Vec<Request> {
         self.stack.push(Panel::Issues(IssueList {
             id: 0,
@@ -244,9 +355,19 @@ impl DrillDown {
         self.reload()
     }
 
-    pub fn open_triage(&mut self, device_id: String) -> Vec<Request> {
-        self.stack.push(triage_panel(device_id));
+    /// Open a device by inventory UUID, as if it had been picked from a site.
+    pub fn open_device(&mut self, device_id: &str) -> Vec<Request> {
+        self.stack.push(linked_device(device_id));
         self.reload()
+    }
+
+    /// True while the top view takes typed text, so `q` and other shortcuts must not fire.
+    pub fn captures_text(&self) -> bool {
+        match self.stack.last() {
+            Some(Panel::ApConfig(p)) => p.captures_text(),
+            Some(Panel::Triage(p)) => p.captures_text(),
+            _ => false,
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -356,9 +477,16 @@ impl DrillDown {
             }
             Some(Panel::Triage(p)) => {
                 p.id = id;
-                p.data = None;
-                p.scroll = 0;
-                vec![Request::Triage {
+                p.reset();
+                vec![Request::TriagePrepare {
+                    panel: id,
+                    device_id: p.device_id.clone(),
+                }]
+            }
+            Some(Panel::ApConfig(p)) => {
+                p.id = id;
+                p.reset();
+                vec![Request::ApLoad {
                     panel: id,
                     device_id: p.device_id.clone(),
                 }]
@@ -375,21 +503,21 @@ impl DrillDown {
             Panel::Issue(p) => p.id == panel,
             Panel::Issues(p) => p.id == panel,
             Panel::Triage(p) => p.id == panel,
+            Panel::ApConfig(p) => p.id == panel,
         }) else {
             return;
         };
+        let sort = self.sort;
         match (view, reply) {
             (Panel::Site(p), Reply::Issues(result)) => {
-                select_first(&mut p.issue_rows, result.as_ref().map_or(0, Vec::len));
-                p.issues = Some(result);
+                store_issues(sort, &mut p.issues, &mut p.issue_rows, result);
             }
             (Panel::Site(p), Reply::Devices(result)) => {
                 select_first(&mut p.device_rows, result.as_ref().map_or(0, Vec::len));
                 p.devices = Some(result);
             }
             (Panel::Device(p), Reply::Issues(result)) => {
-                select_first(&mut p.rows, result.as_ref().map_or(0, Vec::len));
-                p.issues = Some(result);
+                store_issues(sort, &mut p.issues, &mut p.rows, result);
             }
             (Panel::Device(p), Reply::Device(result)) => {
                 p.detail_status = Some(result.map(|d| p.device = d));
@@ -399,10 +527,14 @@ impl DrillDown {
                 p.notice = None;
             }
             (Panel::Issues(p), Reply::Issues(result)) => {
-                select_first(&mut p.rows, result.as_ref().map_or(0, Vec::len));
-                p.issues = Some(result);
+                store_issues(sort, &mut p.issues, &mut p.rows, result);
             }
-            (Panel::Triage(p), Reply::Triage(data)) => p.data = Some(data),
+            (Panel::Triage(p), Reply::TriageTarget(target)) => p.set_target(target),
+            (Panel::Triage(p), Reply::Output(output)) => p.set_output(output),
+            (Panel::ApConfig(p), Reply::ApTarget(target)) => p.target = Some(target.map(|t| *t)),
+            (Panel::ApConfig(p), Reply::ApResult(result)) => {
+                p.stage = apconfig::Stage::Done(*result);
+            }
             _ => {}
         }
     }
@@ -412,6 +544,7 @@ impl DrillDown {
             return Outcome::Ignored;
         };
         let mut open: Option<Panel> = None;
+        let mut resort = false;
         match top {
             Panel::Site(p) => {
                 let (state, len) = match p.tab {
@@ -425,6 +558,7 @@ impl DrillDown {
                     KeyCode::Char('1') => p.tab = SiteTab::Health,
                     KeyCode::Char('2') | KeyCode::Char('i') => p.tab = SiteTab::Issues,
                     KeyCode::Char('3') | KeyCode::Char('d') => p.tab = SiteTab::Devices,
+                    KeyCode::Char('s') if p.tab == SiteTab::Issues => resort = true,
                     KeyCode::Up | KeyCode::Char('k') => move_row(state, len, -1),
                     KeyCode::Down | KeyCode::Char('j') => move_row(state, len, 1),
                     KeyCode::PageUp => move_row(state, len, -10),
@@ -460,12 +594,18 @@ impl DrillDown {
                     KeyCode::PageUp => move_row(&mut p.rows, len, -10),
                     KeyCode::PageDown => move_row(&mut p.rows, len, 10),
                     KeyCode::Enter => open = selected(&p.issues, &p.rows).map(issue_panel),
+                    KeyCode::Char('s') => resort = true,
                     KeyCode::Char('t') => {
                         open = p
                             .lookup
                             .clone()
                             .or_else(|| p.device.id.clone())
-                            .map(triage_panel);
+                            .map(|id| triage_panel(id, device_title(&p.device), Vec::new()));
+                    }
+                    KeyCode::Char('c') if is_ap(&p.device) => {
+                        open = p.lookup.clone().or_else(|| p.device.id.clone()).map(|id| {
+                            Panel::ApConfig(Box::new(ApPanel::new(id, device_title(&p.device))))
+                        });
                     }
                     _ => return self.common_key(code),
                 }
@@ -487,6 +627,34 @@ impl DrillDown {
                         p.scroll = 0;
                     }
                 }
+                KeyCode::Char('a') => {
+                    p.raw = !p.raw;
+                    p.scroll = 0;
+                }
+                KeyCode::Char('t') => {
+                    let issue = p
+                        .detail
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .map_or(&*p.issue, |d| &**d);
+                    if let Some(device_id) = issue.affected_device_id() {
+                        let name = issuedetail::sections(issue)
+                            .into_iter()
+                            .flat_map(|(_, e)| e)
+                            .find(|(label, _)| label == "Name")
+                            .map_or_else(|| device_id.to_string(), |(_, v)| v);
+                        open = Some(triage_panel(
+                            device_id.to_string(),
+                            name,
+                            suggested_commands(issue),
+                        ));
+                    } else {
+                        p.notice = Some(
+                            "No device UUID in this issue; wait for details or check the affected entity.",
+                        );
+                        p.scroll = 0;
+                    }
+                }
                 code if scroll_key(&mut p.scroll, code) => {}
                 _ => return self.common_key(code),
             },
@@ -500,14 +668,39 @@ impl DrillDown {
                     KeyCode::Home => move_row(&mut p.rows, len, isize::MIN),
                     KeyCode::End => move_row(&mut p.rows, len, isize::MAX),
                     KeyCode::Enter => open = selected(&p.issues, &p.rows).map(issue_panel),
+                    KeyCode::Char('s') => resort = true,
                     _ => return self.common_key(code),
                 }
             }
-            Panel::Triage(p) => {
-                if !scroll_key(&mut p.scroll, code) {
-                    return self.common_key(code);
+            Panel::Triage(p) => match p.handle_key(code) {
+                TriageAction::Handled => {}
+                TriageAction::Back => return self.pop(),
+                TriageAction::Unhandled => return self.common_key(code),
+                TriageAction::Run {
+                    runner_id,
+                    commands,
+                } => {
+                    return Outcome::Handled(vec![Request::RunCommands {
+                        panel: p.id,
+                        runner_id,
+                        commands,
+                    }]);
                 }
-            }
+            },
+            Panel::ApConfig(p) => match p.handle_key(code) {
+                ApAction::Handled => {}
+                ApAction::Back => return self.pop(),
+                ApAction::Unhandled => return self.common_key(code),
+                ApAction::Submit(payload) => {
+                    return Outcome::Handled(vec![Request::ApSubmit {
+                        panel: p.id,
+                        payload,
+                    }]);
+                }
+            },
+        }
+        if resort {
+            self.cycle_sort();
         }
         let Some(panel) = open else {
             return Outcome::Handled(Vec::new());
@@ -516,12 +709,14 @@ impl DrillDown {
         Outcome::Handled(self.reload())
     }
 
+    fn pop(&mut self) -> Outcome {
+        self.stack.pop();
+        Outcome::Handled(Vec::new())
+    }
+
     fn common_key(&mut self, code: KeyCode) -> Outcome {
         match code {
-            KeyCode::Esc | KeyCode::Backspace => {
-                self.stack.pop();
-                Outcome::Handled(Vec::new())
-            }
+            KeyCode::Esc | KeyCode::Backspace => self.pop(),
             KeyCode::Char('r') => Outcome::Handled(self.reload()),
             _ => Outcome::Ignored,
         }
@@ -552,34 +747,59 @@ impl DrillDown {
             .constraints([Constraint::Min(3), Constraint::Length(1)])
             .split(inner);
         let (body, footer) = (rows[0], rows[1]);
-        let hint = match top {
+        let sort = format!("s: sort ({})", self.sort.label());
+        let hint: String = match top {
             Panel::Site(p) => {
                 render_site(frame, body, p, site_health);
                 match p.tab {
-                    SiteTab::Health => "Tab/←→: issues, devices | r: reload | Esc: back | q: quit",
-                    _ => {
+                    SiteTab::Health => {
+                        "Tab/←→: issues, devices | r: reload | Esc: back | q: quit".into()
+                    }
+                    SiteTab::Issues => format!(
+                        "Tab/←→: switch list | ↑↓: select | Enter: details | {sort} | r: reload | Esc: back"
+                    ),
+                    SiteTab::Devices => {
                         "Tab/←→: switch list | ↑↓: select | Enter: details | r: reload | Esc: back"
+                            .into()
                     }
                 }
             }
             Panel::Device(p) => {
                 render_device(frame, body, p);
-                "↑↓: select | Enter: issue | t: triage | r: reload | Esc: back"
+                let configure = if is_ap(&p.device) {
+                    " | c: configure AP"
+                } else {
+                    ""
+                };
+                format!(
+                    "↑↓: select | Enter: issue | {sort} | t: run commands{configure} | r: reload | Esc: back"
+                )
             }
             Panel::Issue(p) => {
                 render_issue(frame, body, p);
-                "↑↓/PgUp/PgDn: scroll | d: device | r: reload | Esc: back"
+                format!(
+                    "↑↓/PgUp/PgDn: scroll | d: device | t: run commands | a: {} | r: reload | Esc: back",
+                    if p.raw {
+                        "labelled view"
+                    } else {
+                        "all raw attributes"
+                    }
+                )
             }
             Panel::Issues(p) => {
                 match list_status(&p.issues, "No active issues in this time range.") {
                     Some(status) => frame.render_widget(Paragraph::new(status), body),
                     None => render_issue_table(frame, body, &p.issues, &mut p.rows),
                 }
-                "↑↓: select | Enter: issue details | r: reload | q: quit"
+                format!("↑↓: select | Enter: issue details | {sort} | r: reload | q: quit")
             }
             Panel::Triage(p) => {
-                render_triage(frame, body, p);
-                "↑↓/PgUp/PgDn: scroll | r: rerun triage | Esc: back | q: quit"
+                p.render(frame, body);
+                p.hint().into()
+            }
+            Panel::ApConfig(p) => {
+                p.render(frame, body);
+                p.hint().into()
             }
         };
         frame.render_widget(
@@ -609,6 +829,7 @@ fn issue_panel(issue: &AssuranceIssue) -> Panel {
         issue: Box::new(issue.clone()),
         detail: None,
         notice: None,
+        raw: false,
         scroll: 0,
     })
 }
@@ -627,13 +848,42 @@ fn linked_device(id: &str) -> Panel {
     })
 }
 
-fn triage_panel(device_id: String) -> Panel {
-    Panel::Triage(TriagePanel {
-        id: 0,
-        device_id,
-        data: None,
-        scroll: 0,
-    })
+fn triage_panel(device_id: String, name: String, suggested: Vec<String>) -> Panel {
+    Panel::Triage(Box::new(TriagePanel::new(device_id, name, suggested)))
+}
+
+fn device_title(device: &AssuranceDevice) -> String {
+    device
+        .name
+        .clone()
+        .or_else(|| device.id.clone())
+        .unwrap_or_else(|| "device".into())
+}
+
+fn is_ap(device: &AssuranceDevice) -> bool {
+    device.device_family.as_deref() == Some("Unified AP")
+}
+
+/// Command Runner steps from the issue's suggested actions, in order and without repeats.
+fn suggested_commands(issue: &AssuranceIssue) -> Vec<String> {
+    let mut commands: Vec<String> = Vec::new();
+    for step in issue.suggested_actions.iter().flat_map(|a| &a.steps) {
+        let runner = step
+            .step_type
+            .as_deref()
+            .is_none_or(|t| t.to_ascii_lowercase().contains("command"));
+        if let Some(command) = step
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            && runner
+            && !commands.iter().any(|c| c == command)
+        {
+            commands.push(command.to_string());
+        }
+    }
+    commands
 }
 
 fn dim(text: impl Into<String>) -> Span<'static> {
@@ -1024,10 +1274,10 @@ fn render_device(frame: &mut Frame, area: Rect, p: &mut DevicePanel) {
     }
 }
 
-fn issue_lines(issue: &AssuranceIssue) -> Vec<Line<'static>> {
+fn issue_lines(issue: &AssuranceIssue, raw: bool) -> Vec<Line<'static>> {
     let field = |label: &str, value: String| {
         Line::from(vec![
-            Span::styled(format!("{label:<14} "), Style::default().fg(Color::Gray)),
+            Span::styled(format!("{label:<17} "), Style::default().fg(Color::Gray)),
             Span::raw(value),
         ])
     };
@@ -1058,22 +1308,15 @@ fn issue_lines(issue: &AssuranceIssue) -> Vec<Line<'static>> {
         field("Site", text(&issue.site_hierarchy)),
         field(
             "Affects",
-            format!("{} {}", text(&issue.entity_type), text(&issue.entity_id)),
+            format!(
+                "{} {}",
+                issuedetail::humanize_value(&text(&issue.entity_type)),
+                text(&issue.entity_id)
+            ),
         ),
     ];
     if let Some(t) = issue.device_type.as_deref().filter(|t| !t.is_empty()) {
         lines.push(field("Device type", t.to_string()));
-    }
-    if let Some(id) = issue.affected_device_id() {
-        lines.push(field("Device UUID", id.to_string()));
-    }
-    for attr in &issue.additional_attributes {
-        if let Some(key) = attr.key.as_deref() {
-            let value = display_value(attr.value.as_ref());
-            if !value.is_empty() {
-                lines.push(field(key, value));
-            }
-        }
     }
     if let Some(notes) = issue.notes.as_deref().filter(|n| !n.is_empty()) {
         lines.push(field("Notes", notes.to_string()));
@@ -1106,16 +1349,22 @@ fn issue_lines(issue: &AssuranceIssue) -> Vec<Line<'static>> {
             }
         }
     }
-    if !issue.other.is_empty() {
-        lines.extend([Line::raw(""), heading("Additional details")]);
-        for (key, value) in &issue.other {
-            if !value.is_null() {
-                lines.push(field(
-                    key,
-                    value
-                        .as_str()
-                        .map_or_else(|| value.to_string(), str::to_string),
-                ));
+    if raw {
+        lines.extend([
+            Line::raw(""),
+            heading("Raw attributes (Catalyst Center keys)"),
+        ]);
+        for (key, value) in issuedetail::raw_attributes(issue) {
+            let value = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_string);
+            lines.push(field(&key, value));
+        }
+    } else {
+        for (section, entries) in issuedetail::sections(issue) {
+            lines.extend([Line::raw(""), heading(section)]);
+            for (label, value) in entries {
+                lines.push(field(&label, value));
             }
         }
     }
@@ -1150,69 +1399,7 @@ fn render_issue(frame: &mut Frame, area: Rect, p: &mut IssuePanel) {
         None => lines.push(Line::raw("Loading full issue details...")),
         Some(Ok(_)) => {}
     }
-    lines.extend(issue_lines(issue));
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((p.scroll, 0)),
-        area,
-    );
-}
-
-fn render_triage(frame: &mut Frame, area: Rect, p: &TriagePanel) {
-    let Some(data) = &p.data else {
-        frame.render_widget(
-            Paragraph::new("Collecting the latest Assurance device and interface data..."),
-            area,
-        );
-        return;
-    };
-    let mut lines = match &data.device {
-        Ok(device) => device_lines(device),
-        Err(e) => vec![Line::raw(format!("Device metrics unavailable: {e}"))],
-    };
-    lines.extend([
-        Line::raw(""),
-        heading("Interface findings (latest Assurance sample)"),
-    ]);
-    match &data.interfaces {
-        Ok(interfaces) => {
-            let down = |i: &InterfaceStats| {
-                let up = |s: &str| s.eq_ignore_ascii_case("up");
-                i.admin_status.as_deref().is_some_and(up)
-                    && i.oper_status
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("down"))
-            };
-            let mut flagged: Vec<_> = interfaces
-                .iter()
-                .filter(|i| down(i) || i.problem_count() > 0.0 || i.peak_utilization() >= 80.0)
-                .collect();
-            flagged.sort_by(|a, b| {
-                down(b)
-                    .cmp(&down(a))
-                    .then_with(|| b.problem_count().total_cmp(&a.problem_count()))
-                    .then_with(|| b.peak_utilization().total_cmp(&a.peak_utilization()))
-            });
-            lines.push(Line::raw(if interfaces.is_empty() {
-                "No interface telemetry returned for this device.".into()
-            } else {
-                format!("{} interface(s) flagged out of {} returned: link down, errors/discards, or utilization >=80%.", flagged.len(), interfaces.len())
-            }));
-            for i in flagged {
-                lines.push(Line::raw(format!(
-                    "{} | admin/oper {}/{} | errors + discards {:.0} | peak utilization {:.1}% | {}",
-                    i.name.as_deref().or(i.id.as_deref()).unwrap_or("Unknown interface"),
-                    i.admin_status.as_deref().unwrap_or("?"),
-                    i.oper_status.as_deref().unwrap_or("?"),
-                    i.problem_count(),
-                    i.peak_utilization(),
-                    format_opt_ms(i.timestamp)
-                )));
-            }
-        }
-        Err(e) => lines.push(Line::raw(format!("Interface statistics unavailable: {e}"))),
-    }
+    lines.extend(issue_lines(issue, p.raw));
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -1225,113 +1412,335 @@ fn render_triage(frame: &mut Frame, area: Rect, p: &TriagePanel) {
 mod tests {
     use super::*;
     use crate::test_support::{MockServer, by_path};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn issue(id: &str) -> AssuranceIssue {
         serde_json::from_value(serde_json::json!({"issueId": id, "name": id})).unwrap()
     }
 
-    #[tokio::test]
-    async fn loads_site_and_device_issue_details_and_traces_to_read_only_triage() {
-        const DEVICE: &str = "c30cd70d-6665-4985-b27c-0f2e3c00edd1";
-        const DEVICE_PATH: &str =
-            "/dna/data/api/v1/networkDevices/c30cd70d-6665-4985-b27c-0f2e3c00edd1";
-        let server = MockServer::start(|req| {
-            let response = match req.path.as_str() {
-                "/dna/data/api/v1/assuranceIssues" => json!([{"issueId":"issue-1","name":"High CPU"}]),
-                "/dna/data/api/v1/assuranceIssues/issue-1" => json!({
-                    "issueId":"issue-1", "summary":"CPU threshold exceeded", "entityType":"network device",
-                    "entityId": DEVICE, "suggestedActions":[{"message":"Review CPU history"}]
-                }),
-                "/dna/data/api/v1/networkDevices" => json!([{"id":DEVICE,"name":"switch-1"}]),
-                DEVICE_PATH => json!({"id":DEVICE,"name":"switch-1","metricsDetails":{"cpuUtilization":95}}),
-                "/dna/data/api/v1/interfaces" => json!([{
-                    "name":"Gi1/0/1", "adminStatus":"UP", "operStatus":"DOWN", "rxError":5
-                }]),
-                _ => return (404, "{}".into()),
-            };
-            (200, json!({"response":response}).to_string())
-        }).await;
-        let window = TimeWindow {
-            start_time: 1000,
-            end_time: 2000,
+    async fn apply(
+        drill: &mut DrillDown,
+        server: &MockServer,
+        window: TimeWindow,
+        requests: Vec<Request>,
+    ) {
+        for request in requests {
+            let (panel, reply) = request
+                .fetch(&server.client, &server.config, &server.token, window)
+                .await;
+            drill.apply(panel, reply);
+        }
+    }
+
+    fn press(drill: &mut DrillDown, key: KeyCode) -> Vec<Request> {
+        let Outcome::Handled(requests) = drill.handle_key(key) else {
+            panic!("ignored {key:?}")
         };
-        let mut drill = DrillDown::default();
-        async fn apply(
-            drill: &mut DrillDown,
-            server: &MockServer,
-            window: TimeWindow,
-            requests: Vec<Request>,
-        ) {
-            for request in requests {
-                let (panel, reply) = request
-                    .fetch(&server.client, &server.config, &server.token, window)
-                    .await;
-                drill.apply(panel, reply);
+        requests
+    }
+
+    fn type_text(drill: &mut DrillDown, text: &str) {
+        for c in text.chars() {
+            press(drill, KeyCode::Char(c));
+        }
+    }
+
+    /// Draw the top view at a roomy and a cramped size; rendering must never panic.
+    fn render_all_sizes(drill: &mut DrillDown) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut screen = String::new();
+        for (width, height) in [(140, 40), (50, 10), (20, 5)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| drill.render(frame, Vec::new()))
+                .unwrap();
+            if width == 140 {
+                let buffer = terminal.backend().buffer();
+                for y in 0..height {
+                    for x in 0..width {
+                        screen.push_str(buffer[(x, y)].symbol());
+                    }
+                    screen.push('\n');
+                }
             }
         }
-        fn press(drill: &mut DrillDown, key: KeyCode) -> Vec<Request> {
-            let Outcome::Handled(requests) = drill.handle_key(key) else {
-                panic!("ignored {key:?}")
-            };
-            requests
-        }
+        screen
+    }
+
+    const WINDOW: TimeWindow = TimeWindow {
+        start_time: 1000,
+        end_time: 2000,
+    };
+
+    #[tokio::test]
+    async fn traces_an_issue_to_its_device_and_runs_suggested_commands() {
+        const DEVICE: &str = "c30cd70d-6665-4985-b27c-0f2e3c00edd1";
+        let server = MockServer::start(|req| {
+            let wrap = |v: Value| (200, json!({"response": v}).to_string());
+            match (req.method.as_str(), req.path.as_str()) {
+                (_, "/dna/data/api/v1/assuranceIssues") => {
+                    wrap(json!([{"issueId":"issue-1","name":"High CPU"}]))
+                }
+                (_, "/dna/data/api/v1/assuranceIssues/issue-1") => wrap(json!({
+                    "issueId":"issue-1", "summary":"CPU threshold exceeded",
+                    "entityType":"network device", "entityId": DEVICE,
+                    "additionalAttributes":[{"key":"nwDeviceName","value":"switch-1"}],
+                    "suggestedActions":[{"message":"Check the CPU history", "steps":[
+                        {"command":"show proc cpu history","stepType":"command-Runner","entityId":DEVICE}
+                    ]}]
+                })),
+                (_, "/dna/data/api/v1/networkDevices") => {
+                    wrap(json!([{"id":DEVICE,"name":"switch-1"}]))
+                }
+                (_, p) if p == format!("/dna/data/api/v1/networkDevices/{DEVICE}") => wrap(json!({
+                    "id":DEVICE,"name":"switch-1","deviceFamily":"Switches and Hubs",
+                    "metricsDetails":{"cpuUtilization":95}
+                })),
+                (_, p) if p == format!("/dna/intent/api/v1/network-device/{DEVICE}") => wrap(
+                    json!({"id":DEVICE,"hostname":"switch-1","family":"Switches and Hubs"}),
+                ),
+                ("POST", "/dna/intent/api/v1/network-device-poller/cli/read-request") => {
+                    wrap(json!({"taskId":"cr-1","url":"/api/v1/task/cr-1"}))
+                }
+                (_, "/dna/intent/api/v1/task/cr-1") => {
+                    wrap(json!({"id":"cr-1","progress":"{\"fileId\":\"file-1\"}"}))
+                }
+                (_, "/dna/intent/api/v1/file/file-1") => (
+                    200,
+                    json!([{"deviceUuid": DEVICE, "commandResponses": {
+                        "SUCCESS": {"show proc cpu history": "CPU% per second (last 60 seconds)"},
+                        "FAILURE": {}, "BLACKLISTED": {}
+                    }}])
+                    .to_string(),
+                ),
+                _ => (404, "{}".into()),
+            }
+        })
+        .await;
+        let mut drill = DrillDown::default();
 
         let requests = drill.open_site("site".into(), Some("site-1".into()), "Floor 1".into());
-        apply(&mut drill, &server, window, requests).await;
+        apply(&mut drill, &server, WINDOW, requests).await;
         press(&mut drill, KeyCode::Char('2'));
         let requests = press(&mut drill, KeyCode::Enter);
-        apply(&mut drill, &server, window, requests).await;
-        assert!(matches!(drill.stack.last(), Some(Panel::Issue(p))
-            if p.detail.as_ref().and_then(|d| d.as_ref().ok()).unwrap().suggested_actions[0].message.as_deref() == Some("Review CPU history")));
+        apply(&mut drill, &server, WINDOW, requests).await;
+        assert!(
+            matches!(drill.stack.last(), Some(Panel::Issue(p)) if p.detail.as_ref().is_some_and(Result::is_ok))
+        );
 
+        // From the issue, run its suggested command on the affected device.
+        let requests = press(&mut drill, KeyCode::Char('t'));
+        apply(&mut drill, &server, WINDOW, requests).await;
+        let Some(Panel::Triage(triage)) = drill.stack.last() else {
+            panic!("expected the command view")
+        };
+        assert_eq!(triage.name, "switch-1");
+        let requests = press(&mut drill, KeyCode::Enter);
+        let [Request::RunCommands { commands, .. }] = requests.as_slice() else {
+            panic!("expected one command run")
+        };
+        // Only the suggested command is preselected; presets stay opt-in.
+        assert_eq!(commands, &["show proc cpu history"]);
+        apply(&mut drill, &server, WINDOW, requests).await;
+        let Some(Panel::Triage(triage)) = drill.stack.last() else {
+            panic!("expected the command view")
+        };
+        let Some(triage::RunState::Done(Ok(outputs))) = &triage.run else {
+            panic!("expected command output")
+        };
+        assert_eq!(outputs[0].status, "SUCCESS");
+        assert!(outputs[0].output.contains("CPU%"));
+        let screen = render_all_sizes(&mut drill);
+        assert!(screen.contains("$ show proc cpu history"), "{screen}");
+
+        // Back to the issue, then open its device; it offers commands but not AP configuration.
+        press(&mut drill, KeyCode::Esc);
+        press(&mut drill, KeyCode::Esc);
         let requests = press(&mut drill, KeyCode::Char('d'));
-        apply(&mut drill, &server, window, requests).await;
+        apply(&mut drill, &server, WINDOW, requests).await;
         assert!(
             matches!(drill.stack.last(), Some(Panel::Device(p)) if p.device.name.as_deref() == Some("switch-1"))
         );
-        let requests = press(&mut drill, KeyCode::Enter);
-        apply(&mut drill, &server, window, requests).await;
-        press(&mut drill, KeyCode::Esc);
-        let requests = press(&mut drill, KeyCode::Char('t'));
-        apply(&mut drill, &server, window, requests).await;
-        assert!(matches!(drill.stack.last(), Some(Panel::Triage(p))
-            if p.data.as_ref().unwrap().interfaces.as_ref().unwrap()[0].rx_error == Some(5.0)));
+        assert!(matches!(
+            drill.handle_key(KeyCode::Char('c')),
+            Outcome::Ignored
+        ));
+        assert!(matches!(drill.stack.last(), Some(Panel::Device(_))));
 
         let mut issues = DrillDown::default();
         let requests = issues.open_issues();
-        apply(&mut issues, &server, window, requests).await;
+        apply(&mut issues, &server, WINDOW, requests).await;
         assert!(
             matches!(issues.stack.last(), Some(Panel::Issues(p)) if p.rows.selected() == Some(0))
         );
 
         let requests = by_path(&server.requests());
         assert!(
-            requests
-                .values()
-                .flatten()
-                .all(|req| req.method == "GET" && req.headers["x-auth-token"] == "mock-token")
+            server
+                .requests()
+                .iter()
+                .all(|req| req.headers["x-auth-token"] == "mock-token")
         );
         let issue_queries = &requests["/dna/data/api/v1/assuranceIssues"];
         assert_eq!(issue_queries[0].param("siteHierarchyId"), Some("*site-1*"));
         assert_eq!(issue_queries[1].param("networkDeviceId"), Some(DEVICE));
         assert_eq!(issue_queries[2].param("networkDeviceId"), None);
-        assert_eq!(issue_queries[2].param("siteHierarchyId"), None);
         for query in issue_queries {
             assert_eq!(query.param("startTime"), Some("1000"));
             assert_eq!(query.param("endTime"), Some("2000"));
             assert_eq!(query.param("status"), Some("active"));
         }
-        let details = &requests["/dna/data/api/v1/assuranceIssues/issue-1"];
-        assert_eq!(details.len(), 2);
-        assert!(details.iter().all(|req| req.query.is_empty()));
+        let run = &requests["/dna/intent/api/v1/network-device-poller/cli/read-request"];
+        assert_eq!(run.len(), 1);
+        assert_eq!(run[0].method, "POST");
+        assert_eq!(run[0].body["commands"], json!(["show proc cpu history"]));
+        assert_eq!(run[0].body["deviceUuids"], json!([DEVICE]));
+    }
+
+    #[tokio::test]
+    async fn configures_an_ap_from_its_device_view() {
+        const AP: &str = "ccc9bcbc-635c-4d83-aa89-eac504739f78";
+        let server = MockServer::start(|req| {
+            let wrap = |v: Value| (200, json!({"response": v}).to_string());
+            match (req.method.as_str(), req.path.as_str()) {
+                (_, p) if p == format!("/dna/data/api/v1/networkDevices/{AP}") => {
+                    wrap(json!({"id":AP,"name":"TVC-04-AP117","deviceFamily":"Unified AP"}))
+                }
+                (_, "/dna/data/api/v1/assuranceIssues") => wrap(json!([])),
+                (_, p) if p == format!("/dna/intent/api/v1/network-device/{AP}") => wrap(json!({
+                    "id":AP, "hostname":"TVC-04-AP117", "family":"Unified AP",
+                    "apEthernetMacAddress":"dc:8c:37:80:a4:20"
+                })),
+                ("GET", "/dna/intent/api/v1/wireless/accesspoint-configuration/summary") => (
+                    200,
+                    json!({"apName":"TVC-04-AP117","adminStatus":"Enabled","apMode":"Local",
+                        "ledStatus":"Enabled","primaryControllerName":"wlc-1",
+                        "primaryIpAddress":"10.96.255.20",
+                        "radioDTOs":[{"ifType":2,"adminStatus":"Enabled","channelNumber":36,
+                            "channelAssignmentMode":"Global","powerlevel":3,
+                            "powerAssignmentMode":"Global","cleanAirSI":"Enabled"}]})
+                    .to_string(),
+                ),
+                ("POST", "/dna/intent/api/v2/wireless/accesspoint-configuration") => {
+                    wrap(json!({"taskId":"ap-task"}))
+                }
+                (_, "/dna/intent/api/v1/task/ap-task") => {
+                    wrap(json!({"id":"ap-task","isError":false,"endTime":5,"progress":"done"}))
+                }
+                _ => (404, "{}".into()),
+            }
+        })
+        .await;
+        let mut drill = DrillDown::default();
+        let requests = drill.open_device(AP);
+        apply(&mut drill, &server, WINDOW, requests).await;
+
+        let requests = press(&mut drill, KeyCode::Char('c'));
+        apply(&mut drill, &server, WINDOW, requests).await;
+        let Some(Panel::ApConfig(ap)) = drill.stack.last() else {
+            panic!("expected AP configuration")
+        };
+        let target = ap.target.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(target.ethernet_mac, "dc:8c:37:80:a4:20");
+        assert_eq!(target.current[7], "wlc-1,10.96.255.20");
         assert_eq!(
-            requests[DEVICE_PATH][0].params("view"),
-            ["configuration", "metrics"]
+            target.current[14],
+            "admin enabled · channel 36 (global) · power 3 (global)"
         );
-        let interfaces = &requests["/dna/data/api/v1/interfaces"][0];
-        assert_eq!(interfaces.param("networkDeviceId"), Some(DEVICE));
-        assert_eq!(interfaces.params("view"), ["configuration", "statistics"]);
+        assert!(drill.captures_text());
+        let screen = render_all_sizes(&mut drill);
+        assert!(screen.contains("Primary controller"), "{screen}");
+        assert!(screen.contains("wlc-1,10.96.255.20"), "{screen}");
+
+        // Typing `q` and `r` edits the form instead of quitting or reloading.
+        type_text(&mut drill, "TVC-04-AP117-rq");
+        for _ in 0..4 {
+            press(&mut drill, KeyCode::Down);
+        }
+        type_text(&mut drill, "off");
+        assert!(press(&mut drill, KeyCode::Enter).is_empty());
+        assert!(!drill.captures_text());
+        let requests = press(&mut drill, KeyCode::F(8));
+        apply(&mut drill, &server, WINDOW, requests).await;
+        let screen = render_all_sizes(&mut drill);
+        assert!(screen.contains("Completed"), "{screen}");
+        let Some(Panel::ApConfig(ap)) = drill.stack.last() else {
+            panic!("expected AP configuration")
+        };
+        let apconfig::Stage::Done(result) = &ap.stage else {
+            panic!("expected a finished submission")
+        };
+        assert_eq!(result.task_id.as_deref(), Ok("ap-task"));
+        assert!(matches!(&result.status, Some(Ok(task)) if task.end_time == Some(5)));
+
+        let requests = by_path(&server.requests());
+        let summary = &requests["/dna/intent/api/v1/wireless/accesspoint-configuration/summary"][0];
+        assert_eq!(summary.param("key"), Some("dc:8c:37:80:a4:20"));
+        let submitted = &requests["/dna/intent/api/v2/wireless/accesspoint-configuration"];
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(
+            submitted[0].body,
+            json!({
+                "apList": [{"macAddress":"dc:8c:37:80:a4:20","apName":"TVC-04-AP117",
+                            "apNameNew":"TVC-04-AP117-rq"}],
+                "radioConfigurations": [],
+                "configureLedStatus": true, "ledStatus": false
+            })
+        );
+    }
+
+    #[test]
+    fn sort_key_reorders_issue_lists_and_keeps_the_selection() {
+        let mk = |id: &str, pri: &str, site: &str, at: i64| -> AssuranceIssue {
+            serde_json::from_value(json!({"issueId": id, "priority": pri,
+                "siteHierarchy": site, "mostRecentOccurredTime": at}))
+            .unwrap()
+        };
+        let mut drill = DrillDown::default();
+        let Request::AllIssues { panel } = drill.open_issues().remove(0) else {
+            panic!("expected issue list request")
+        };
+        drill.apply(
+            panel,
+            Reply::Issues(Ok(vec![
+                mk("old-p1", "P1", "Global/B", 10),
+                mk("new-p3", "P3", "Global/A", 30),
+                mk("mid-p2", "P2", "Global/C", 20),
+            ])),
+        );
+        let order = |drill: &DrillDown| match drill.stack.last() {
+            Some(Panel::Issues(p)) => {
+                let issues = p.issues.as_ref().unwrap().as_ref().unwrap();
+                let ids: Vec<_> = issues.iter().map(|i| i.issue_id.clone().unwrap()).collect();
+                (
+                    ids,
+                    issues[p.rows.selected().unwrap()].issue_id.clone().unwrap(),
+                )
+            }
+            _ => panic!("issue list closed"),
+        };
+        assert_eq!(order(&drill).0, ["new-p3", "mid-p2", "old-p1"]);
+        drill.handle_key(KeyCode::Down);
+        assert_eq!(order(&drill).1, "mid-p2");
+
+        drill.handle_key(KeyCode::Char('s'));
+        assert_eq!(
+            order(&drill),
+            (
+                vec!["old-p1".into(), "mid-p2".into(), "new-p3".into()],
+                "mid-p2".into()
+            )
+        );
+        drill.handle_key(KeyCode::Char('s'));
+        assert_eq!(
+            order(&drill),
+            (
+                vec!["new-p3".into(), "old-p1".into(), "mid-p2".into()],
+                "mid-p2".into()
+            )
+        );
+        drill.handle_key(KeyCode::Char('s'));
+        assert_eq!(order(&drill).0, ["new-p3", "mid-p2", "old-p1"]);
     }
 
     #[test]

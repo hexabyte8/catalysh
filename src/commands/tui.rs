@@ -23,13 +23,11 @@ pub enum TuiCommands {
         #[arg(long, default_value_t = 24, value_parser = hours_arg)]
         hours: u32,
     },
-    /// Run read-only Assurance triage for one device
-    Triage {
+    /// Open one device: health, active issues, Command Runner triage and AP configuration
+    Device {
         /// Device hostname, IP address, MAC address, serial number or UUID
         device: String,
     },
-    /// Run Catalyst Center workflows
-    Workflows,
     /// View total, wired and wireless Assurance client counts
     Connections {
         #[command(flatten)]

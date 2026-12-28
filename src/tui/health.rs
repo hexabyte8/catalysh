@@ -551,7 +551,7 @@ fn run_app(
             && key.kind == KeyEventKind::Press
         {
             match key.code {
-                KeyCode::Char('q') => return Ok(()),
+                KeyCode::Char('q') if !app.drill.captures_text() => return Ok(()),
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Ok(());
                 }
