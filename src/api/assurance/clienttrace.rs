@@ -280,7 +280,7 @@ pub async fn collect_client_trace(
     window: TimeWindow,
     event_limit: usize,
 ) -> Result<ClientTrace> {
-    let detail = find_client(client, config, token, selector).await?;
+    let detail = find_client(client, config, token, selector, window).await?;
     let mac = detail
         .mac_address
         .as_deref()
