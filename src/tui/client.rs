@@ -18,6 +18,7 @@ use tokio::{runtime::Runtime, task::JoinHandle};
 
 use super::common::{Series, TerminalSession, centered, latest_token, render_chart, scroll_key};
 use super::eventdetail;
+use super::search::Search;
 use super::timerange::{PickerAction, Range, RangePicker};
 use crate::api::assurance::{
     TimeWindow,
@@ -52,6 +53,24 @@ struct App {
     events: TableState,
     detail: Option<EventDetail>,
     picker: Option<RangePicker>,
+    search: Search,
+}
+
+/// Text a search can match in an event row.
+fn event_matches(search: &Search, e: &AssuranceEvent) -> bool {
+    let result = event_result(e);
+    let location = e.location();
+    search.matches([
+        e.name.as_deref().unwrap_or_default(),
+        e.details.as_deref().unwrap_or_default(),
+        result.as_str(),
+        location.as_str(),
+        e.ssid.as_deref().unwrap_or_default(),
+        e.ap_mac.as_deref().unwrap_or_default(),
+        e.network_device_name.as_deref().unwrap_or_default(),
+        e.reason_description.as_deref().unwrap_or_default(),
+        e.failure_category.as_deref().unwrap_or_default(),
+    ])
 }
 
 struct EventDetail {
@@ -62,11 +81,19 @@ struct EventDetail {
 }
 
 impl App {
-    fn events(&self) -> &[crate::api::assurance::events::AssuranceEvent] {
+    fn all_events(&self) -> &[AssuranceEvent] {
         match &self.trace {
             Some(Ok(trace)) => trace.events.data.as_deref().unwrap_or_default(),
             _ => &[],
         }
+    }
+
+    /// Events that match the search, as shown in the table.
+    fn events(&self) -> Vec<&AssuranceEvent> {
+        self.all_events()
+            .iter()
+            .filter(|e| event_matches(&self.search, e))
+            .collect()
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -170,6 +197,7 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
         events: TableState::default(),
         detail: None,
         picker: None,
+        search: Search::default(),
     };
     app.move_selection(0);
 
@@ -241,6 +269,28 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
                 }
                 continue;
             }
+            if app.detail.is_none() {
+                if app.search.editing {
+                    if app.search.edit(key.code) {
+                        app.events.select(None);
+                        app.move_selection(0);
+                    }
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Char('/') => {
+                        app.search.start();
+                        continue;
+                    }
+                    KeyCode::Esc if app.search.active() => {
+                        app.search.clear();
+                        app.events.select(None);
+                        app.move_selection(0);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             match key.code {
                 KeyCode::Char('q') => return Ok(()),
                 KeyCode::Char('a') if app.detail.is_some() => {
@@ -293,7 +343,11 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
                 KeyCode::PageUp => app.move_selection(-10),
                 KeyCode::PageDown => app.move_selection(10),
                 KeyCode::Enter => {
-                    if let Some(summary) = app.events.selected().and_then(|i| app.events().get(i)) {
+                    let summary = app
+                        .events
+                        .selected()
+                        .and_then(|i| app.events().get(i).map(|e| (*e).clone()));
+                    if let Some(summary) = summary {
                         if let Some(id) = summary.id.clone().filter(|id| !id.is_empty()) {
                             let (client, config, token) =
                                 (client.clone(), ctx.config.clone(), latest_token(&ctx.token));
@@ -302,7 +356,7 @@ pub fn launch(selector: String, hours: u32, refresh_secs: u64) -> Result<()> {
                             }));
                         }
                         app.detail = Some(EventDetail {
-                            summary: summary.clone(),
+                            summary,
                             full: None,
                             scroll: 0,
                             raw: false,
@@ -396,7 +450,7 @@ fn draw(frame: &mut Frame, app: &mut App, loading: bool) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
         .split(areas[2]);
-    draw_events(frame, middle[0], trace, &mut app.events);
+    draw_events(frame, middle[0], trace, &app.search, &mut app.events);
     draw_issues(frame, middle[1], trace);
     draw_trends(frame, areas[3], trace);
 
@@ -413,7 +467,7 @@ fn draw(frame: &mut Frame, app: &mut App, loading: bool) {
             .map(|d| format!(" (auto every {}s)", d.as_secs()))
             .unwrap_or_default();
         format!(
-            "{}, {age}{auto} | ↑↓ select event | Enter: details | w: time range{} | r: refresh | q: quit",
+            "{}, {age}{auto} | ↑↓ select event | Enter: details | /: search | w: time range{} | r: refresh | q: quit",
             app.range.describe(),
             if app.devices.len() > 1 {
                 " | Tab: device"
@@ -422,10 +476,14 @@ fn draw(frame: &mut Frame, app: &mut App, loading: bool) {
             }
         )
     };
-    frame.render_widget(
-        Paragraph::new(status).style(Style::default().fg(Color::DarkGray)),
-        areas[4],
-    );
+    let search = app.search.line(app.events().len(), app.all_events().len());
+    match search {
+        Some(line) => frame.render_widget(Paragraph::new(line), areas[4]),
+        None => frame.render_widget(
+            Paragraph::new(status).style(Style::default().fg(Color::DarkGray)),
+            areas[4],
+        ),
+    }
 }
 
 fn draw_event_detail(frame: &mut Frame, detail: &EventDetail) {
@@ -563,7 +621,13 @@ fn draw_findings(frame: &mut Frame, area: Rect, findings: &[String]) {
     );
 }
 
-fn draw_events(frame: &mut Frame, area: Rect, trace: &ClientTrace, state: &mut TableState) {
+fn draw_events(
+    frame: &mut Frame,
+    area: Rect,
+    trace: &ClientTrace,
+    search: &Search,
+    state: &mut TableState,
+) {
     let title = if trace
         .events
         .data
@@ -590,6 +654,7 @@ fn draw_events(frame: &mut Frame, area: Rect, trace: &ClientTrace, state: &mut T
         .as_deref()
         .unwrap_or_default()
         .iter()
+        .filter(|e| event_matches(search, e))
         .map(|e| {
             let style = if e.is_failure() {
                 Style::default().fg(Color::Red)

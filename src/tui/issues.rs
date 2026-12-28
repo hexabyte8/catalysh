@@ -14,7 +14,17 @@ use crate::helpers::{command_utils::CommandContext, http, resolver};
 const PRESETS: [u32; 4] = [3, 24, 168, 720];
 const MAX_HOURS: u32 = 720;
 
-pub fn launch(hours: u32, device: Option<&str>) -> Result<()> {
+/// The first view of the issues, device and devices TUIs.
+pub enum Start<'a> {
+    Issues,
+    /// One device by hostname, IP, MAC, serial number or UUID.
+    Device(&'a str),
+    Devices {
+        unassigned: bool,
+    },
+}
+
+pub fn launch(hours: u32, start: Start) -> Result<()> {
     let runtime = Runtime::new()?;
     let ctx = runtime.block_on(CommandContext::new())?;
     let client = http::build_client(&ctx.config)?;
@@ -22,8 +32,13 @@ pub fn launch(hours: u32, device: Option<&str>) -> Result<()> {
     let range = Cell::new(Range::Last(hours.clamp(1, MAX_HOURS)));
     drill.range_label = range.get().describe();
     let mut picker: Option<RangePicker> = None;
-    let requests = match device {
-        Some(device) => {
+    let name = match start {
+        Start::Issues => "issues",
+        Start::Device(_) => "device",
+        Start::Devices { .. } => "devices",
+    };
+    let requests = match start {
+        Start::Device(device) => {
             let device = device.trim();
             ensure!(!device.is_empty(), "A device selector is required");
             let id = if resolver::is_uuid(device) {
@@ -33,9 +48,10 @@ pub fn launch(hours: u32, device: Option<&str>) -> Result<()> {
             };
             drill.open_device(&id)
         }
-        None => drill.open_issues(),
+        Start::Issues => drill.open_issues(),
+        Start::Devices { unassigned } => drill.open_inventory(unassigned),
     };
-    let mut session = TerminalSession::start(if device.is_some() { "device" } else { "issues" })?;
+    let mut session = TerminalSession::start(name)?;
     let (tx, rx) = channel();
     let notify = tx.clone();
     let fetcher = drill.fetcher(move |panel, reply| {

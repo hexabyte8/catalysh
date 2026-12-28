@@ -6,7 +6,7 @@ use crate::helpers::http;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
     pub id: Option<String>,
@@ -79,12 +79,26 @@ pub async fn follow_task(
     poll: std::time::Duration,
     max_wait: std::time::Duration,
 ) -> Result<Task> {
+    follow_task_with(client, config, token, task_id, poll, max_wait, |_| {}).await
+}
+
+/// [`follow_task`], calling `on_status` with each status seen while it runs.
+pub async fn follow_task_with(
+    client: &reqwest::Client,
+    config: &Config,
+    token: &Token,
+    task_id: &str,
+    poll: std::time::Duration,
+    max_wait: std::time::Duration,
+    on_status: impl Fn(&Task),
+) -> Result<Task> {
     let started = std::time::Instant::now();
     loop {
         let task = get_task_with_client(client, config, token, task_id)
             .await?
             .response
             .ok_or_else(|| anyhow::anyhow!("No details returned for the task"))?;
+        on_status(&task);
         let ended = task.is_error == Some(true) || task.end_time.is_some_and(|t| t > 0);
         if ended || started.elapsed() >= max_wait {
             return Ok(task);

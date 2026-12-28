@@ -8,15 +8,20 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap},
+    widgets::{Block, Borders, Clear, Paragraph, TableState, Tabs, Wrap},
 };
 
 use std::time::{Duration, Instant};
 
 use super::apconfig::{self, ApAction, ApPanel, ApResult, ApTarget};
+use super::assign::{self, AssignAction, AssignPanel, Batch};
 use super::common::{centered, scroll_key};
+use super::devicelist::{
+    AssignTarget, Inventory, InventoryPanel, Show, device_matches, load_inventory, render_devices,
+};
 use super::issuedetail::{self, IssueSort};
 use super::issuelist::{Fetcher, IssueCache, IssueSlot, LiveViews};
+use super::search::Search;
 use super::triage::{self, Target, TriageAction, TriagePanel};
 use crate::api::assurance::{
     TimeWindow, format_opt_ms,
@@ -25,6 +30,7 @@ use crate::api::assurance::{
     truncate,
 };
 use crate::api::commandrunner::{CommandOutput, run_read_commands};
+use crate::api::sites::hierarchy::{SiteNode, get_site_nodes};
 use crate::{api::authentication::auth::Token, app::config::Config};
 use serde_json::Value;
 
@@ -32,6 +38,7 @@ use serde_json::Value;
 const TASK_POLL: Duration = Duration::from_secs(3);
 const COMMAND_WAIT: Duration = Duration::from_secs(180);
 const AP_TASK_WAIT: Duration = Duration::from_secs(120);
+const ASSIGN_WAIT: Duration = Duration::from_secs(120);
 use reqwest::Client;
 
 pub type Loaded<T> = std::result::Result<T, String>;
@@ -82,6 +89,17 @@ pub enum Request {
         runner_id: String,
         commands: Vec<String>,
     },
+    Inventory {
+        panel: u64,
+    },
+    Sites {
+        panel: u64,
+    },
+    Assign {
+        panel: u64,
+        device_ids: Vec<String>,
+        site_id: String,
+    },
 }
 
 pub enum Reply {
@@ -98,6 +116,11 @@ pub enum Reply {
     ApResult(Box<ApResult>),
     TriageTarget(Loaded<Target>),
     Output(Loaded<Vec<CommandOutput>>),
+    Inventory(Loaded<Box<Inventory>>),
+    Sites(Loaded<Vec<SiteNode>>),
+    Assigned(Vec<Batch>),
+    /// Latest status of a task the view is waiting for.
+    TaskProgress(String, Option<String>),
 }
 
 impl Request {
@@ -110,6 +133,12 @@ impl Request {
         ctx: &Fetcher,
     ) -> (u64, Reply) {
         let error = |e| format!("{e:#}");
+        let progress = |panel: u64, id: &str, task: &crate::api::task::Task| {
+            (ctx.notify)(
+                panel,
+                Reply::TaskProgress(id.to_string(), task.progress.clone()),
+            );
+        };
         let issues = |panel: u64, fresh: bool, site: Option<String>, device: Option<String>| async move {
             let scope = match (&site, &device) {
                 (Some(id), _) => format!("site:{id}"),
@@ -194,8 +223,16 @@ impl Request {
             Self::ApSubmit { panel, payload } => (
                 panel,
                 Reply::ApResult(Box::new(
-                    apconfig::submit(client, config, token, &payload, TASK_POLL, AP_TASK_WAIT)
-                        .await,
+                    apconfig::submit(
+                        client,
+                        config,
+                        token,
+                        &payload,
+                        TASK_POLL,
+                        AP_TASK_WAIT,
+                        |id, task| progress(panel, id, task),
+                    )
+                    .await,
                 )),
             ),
             Self::TriagePrepare { panel, device_id } => (
@@ -224,6 +261,38 @@ impl Request {
                     )
                     .await
                     .map_err(error),
+                ),
+            ),
+            Self::Inventory { panel } => (
+                panel,
+                Reply::Inventory(
+                    load_inventory(client, config, token)
+                        .await
+                        .map(Box::new)
+                        .map_err(error),
+                ),
+            ),
+            Self::Sites { panel } => (
+                panel,
+                Reply::Sites(get_site_nodes(client, config, token).await.map_err(error)),
+            ),
+            Self::Assign {
+                panel,
+                device_ids,
+                site_id,
+            } => (
+                panel,
+                Reply::Assigned(
+                    assign::assign(
+                        client,
+                        config,
+                        token,
+                        &device_ids,
+                        &site_id,
+                        (TASK_POLL, ASSIGN_WAIT),
+                        |id, task| progress(panel, id, task),
+                    )
+                    .await,
                 ),
             ),
         }
@@ -260,6 +329,20 @@ pub struct SitePanel {
     issues: IssueSlot,
     devices: Option<Loaded<Vec<AssuranceDevice>>>,
     device_rows: TableState,
+    device_search: Search,
+}
+
+impl SitePanel {
+    /// The site's devices that match the search.
+    fn shown_devices(&self) -> Vec<&AssuranceDevice> {
+        match &self.devices {
+            Some(Ok(list)) => list
+                .iter()
+                .filter(|d| device_matches(&self.device_search, d))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 pub struct DevicePanel {
@@ -292,6 +375,8 @@ pub enum Panel {
     Issues(IssueList),
     Triage(Box<TriagePanel>),
     ApConfig(Box<ApPanel>),
+    Inventory(Box<InventoryPanel>),
+    Assign(Box<AssignPanel>),
 }
 
 impl Panel {
@@ -303,6 +388,8 @@ impl Panel {
             Panel::Issues(p) => p.id,
             Panel::Triage(p) => p.id,
             Panel::ApConfig(p) => p.id,
+            Panel::Inventory(p) => p.id,
+            Panel::Assign(p) => p.id,
         }
     }
 
@@ -314,6 +401,71 @@ impl Panel {
             Panel::Issues(p) => p.issues.label("Active issues").trim().to_string(),
             Panel::Triage(p) => format!("Run commands: {}", p.name),
             Panel::ApConfig(p) => format!("Configure {}", p.name),
+            Panel::Inventory(p) => p.title(),
+            Panel::Assign(p) => p.title(),
+        }
+    }
+
+    fn search(&self) -> Option<&Search> {
+        match self {
+            Panel::Site(p) => match p.tab {
+                SiteTab::Issues => Some(&p.issues.search),
+                SiteTab::Devices => Some(&p.device_search),
+                SiteTab::Health => None,
+            },
+            Panel::Device(p) => Some(&p.issues.search),
+            Panel::Issues(p) => Some(&p.issues.search),
+            Panel::Inventory(p) => Some(&p.search),
+            _ => None,
+        }
+    }
+
+    fn search_mut(&mut self) -> Option<&mut Search> {
+        match self {
+            Panel::Site(p) => match p.tab {
+                SiteTab::Issues => Some(&mut p.issues.search),
+                SiteTab::Devices => Some(&mut p.device_search),
+                SiteTab::Health => None,
+            },
+            Panel::Device(p) => Some(&mut p.issues.search),
+            Panel::Issues(p) => Some(&mut p.issues.search),
+            Panel::Inventory(p) => Some(&mut p.search),
+            _ => None,
+        }
+    }
+
+    /// The search changed: select the first matching row.
+    fn refilter(&mut self) {
+        match self {
+            Panel::Site(p) if p.tab == SiteTab::Devices => {
+                let len = p.shown_devices().len();
+                select_first(&mut p.device_rows, len);
+            }
+            Panel::Site(p) => p.issues.refilter(),
+            Panel::Device(p) => p.issues.refilter(),
+            Panel::Issues(p) => p.issues.refilter(),
+            Panel::Inventory(p) => p.refilter(),
+            _ => {}
+        }
+    }
+
+    /// Rows shown and total rows of the searchable list.
+    fn counts(&self) -> (usize, usize) {
+        match self {
+            Panel::Site(p) if p.tab == SiteTab::Devices => {
+                (p.shown_devices().len(), loaded_len(&p.devices))
+            }
+            Panel::Site(p) => (p.issues.len(), p.issues.items().len()),
+            Panel::Device(p) => (p.issues.len(), p.issues.items().len()),
+            Panel::Issues(p) => (p.issues.len(), p.issues.items().len()),
+            Panel::Inventory(p) => (
+                p.len(),
+                match &p.data {
+                    Some(Ok(inv)) => inv.devices.len(),
+                    _ => 0,
+                },
+            ),
+            _ => (0, 0),
         }
     }
 }
@@ -398,8 +550,23 @@ impl DrillDown {
         match self.stack.last() {
             Some(Panel::ApConfig(p)) => p.captures_text(),
             Some(Panel::Triage(p)) => p.captures_text(),
-            _ => false,
+            Some(Panel::Assign(p)) => p.captures_text(),
+            Some(panel) => panel.search().is_some_and(|s| s.editing),
+            None => false,
         }
+    }
+
+    /// Open the device inventory, optionally showing only devices without a site.
+    pub fn open_inventory(&mut self, unassigned: bool) -> Vec<Request> {
+        self.stack
+            .push(Panel::Inventory(Box::new(InventoryPanel::new(
+                if unassigned {
+                    Show::Unassigned
+                } else {
+                    Show::All
+                },
+            ))));
+        self.reload()
     }
 
     pub fn is_open(&self) -> bool {
@@ -429,6 +596,7 @@ impl DrillDown {
             issues: IssueSlot::default(),
             devices: None,
             device_rows: TableState::default(),
+            device_search: Search::default(),
         }));
         self.reload()
     }
@@ -536,6 +704,16 @@ impl DrillDown {
                     device_id: p.device_id.clone(),
                 }]
             }
+            Some(Panel::Inventory(p)) => {
+                p.id = id;
+                p.data = None;
+                vec![Request::Inventory { panel: id }]
+            }
+            Some(Panel::Assign(p)) => {
+                p.id = id;
+                p.reset();
+                vec![Request::Sites { panel: id }]
+            }
             _ => Vec::new(),
         }
     }
@@ -585,6 +763,21 @@ impl DrillDown {
             (Panel::ApConfig(p), Reply::ApResult(result)) => {
                 p.stage = apconfig::Stage::Done(*result);
             }
+            (Panel::Inventory(p), Reply::Inventory(result)) => p.set(result.map(|i| *i)),
+            (Panel::Assign(p), Reply::Sites(sites)) => p.set_sites(sites),
+            (Panel::ApConfig(p), Reply::TaskProgress(id, progress)) => {
+                if let apconfig::Stage::Submitting(waiting) = &mut p.stage {
+                    waiting.update(id, progress);
+                }
+            }
+            (Panel::Assign(p), Reply::TaskProgress(id, progress)) => {
+                if let assign::Stage::Submitting(waiting) = &mut p.stage {
+                    waiting.update(id, progress);
+                }
+            }
+            (Panel::Assign(p), Reply::Assigned(batches)) => {
+                p.stage = assign::Stage::Done(batches);
+            }
             _ => {}
         }
     }
@@ -593,16 +786,37 @@ impl DrillDown {
         let Some(top) = self.stack.last_mut() else {
             return Outcome::Ignored;
         };
+        if let Some(search) = top.search_mut() {
+            if search.editing {
+                if search.edit(code) {
+                    top.refilter();
+                }
+                return Outcome::Handled(Vec::new());
+            }
+            match code {
+                KeyCode::Char('/') => {
+                    search.start();
+                    return Outcome::Handled(Vec::new());
+                }
+                KeyCode::Esc if search.active() => {
+                    search.clear();
+                    top.refilter();
+                    return Outcome::Handled(Vec::new());
+                }
+                _ => {}
+            }
+        }
         let mut open: Option<Panel> = None;
         let mut resort = false;
         match top {
             Panel::Site(p) => {
+                let device_count = p.shown_devices().len();
                 let (state, len) = match p.tab {
                     SiteTab::Issues => {
                         let len = p.issues.len();
                         (&mut p.issues.rows, len)
                     }
-                    SiteTab::Devices => (&mut p.device_rows, loaded_len(&p.devices)),
+                    SiteTab::Devices => (&mut p.device_rows, device_count),
                     SiteTab::Health => (&mut p.issues.rows, 0),
                 };
                 match code {
@@ -612,6 +826,14 @@ impl DrillDown {
                     KeyCode::Char('2') | KeyCode::Char('i') => p.tab = SiteTab::Issues,
                     KeyCode::Char('3') | KeyCode::Char('d') => p.tab = SiteTab::Devices,
                     KeyCode::Char('s') if p.tab == SiteTab::Issues => resort = true,
+                    KeyCode::Char('a') if p.tab == SiteTab::Devices => {
+                        open = p
+                            .device_rows
+                            .selected()
+                            .and_then(|i| p.shown_devices().get(i).copied())
+                            .and_then(|d| AssignTarget::of(d, None))
+                            .map(|t| Panel::Assign(Box::new(AssignPanel::new(vec![t]))));
+                    }
                     KeyCode::Up | KeyCode::Char('k') => move_row(state, len, -1),
                     KeyCode::Down | KeyCode::Char('j') => move_row(state, len, 1),
                     KeyCode::PageUp => move_row(state, len, -10),
@@ -623,15 +845,20 @@ impl DrillDown {
                             open = p.issues.selected().map(issue_panel);
                         }
                         SiteTab::Devices => {
-                            open = selected(&p.devices, &p.device_rows).map(|d| {
-                                Panel::Device(DevicePanel {
-                                    id: 0,
-                                    device: Box::new(d.clone()),
-                                    lookup: None,
-                                    detail_status: None,
-                                    issues: IssueSlot::default(),
-                                })
-                            });
+                            let shown = p.shown_devices();
+                            open = p
+                                .device_rows
+                                .selected()
+                                .and_then(|i| shown.get(i))
+                                .map(|d| {
+                                    Panel::Device(DevicePanel {
+                                        id: 0,
+                                        device: Box::new((*d).clone()),
+                                        lookup: None,
+                                        detail_status: None,
+                                        issues: IssueSlot::default(),
+                                    })
+                                });
                         }
                         SiteTab::Health => {}
                     },
@@ -654,6 +881,10 @@ impl DrillDown {
                             .clone()
                             .or_else(|| p.device.id.clone())
                             .map(|id| triage_panel(id, device_title(&p.device), Vec::new()));
+                    }
+                    KeyCode::Char('a') => {
+                        open = AssignTarget::of(&p.device, p.lookup.as_deref())
+                            .map(|t| Panel::Assign(Box::new(AssignPanel::new(vec![t]))));
                     }
                     KeyCode::Char('c') if is_ap(&p.device) => {
                         open = p.lookup.clone().or_else(|| p.device.id.clone()).map(|id| {
@@ -752,6 +983,53 @@ impl DrillDown {
                     }]);
                 }
             },
+            Panel::Inventory(p) => {
+                let len = p.len();
+                match code {
+                    KeyCode::Up | KeyCode::Char('k') => move_row(&mut p.rows, len, -1),
+                    KeyCode::Down | KeyCode::Char('j') => move_row(&mut p.rows, len, 1),
+                    KeyCode::PageUp => move_row(&mut p.rows, len, -10),
+                    KeyCode::PageDown => move_row(&mut p.rows, len, 10),
+                    KeyCode::Home => move_row(&mut p.rows, len, isize::MIN),
+                    KeyCode::End => move_row(&mut p.rows, len, isize::MAX),
+                    KeyCode::Char(' ') => {
+                        p.toggle_mark();
+                        move_row(&mut p.rows, len, 1);
+                    }
+                    KeyCode::Char('u') => p.cycle_show(),
+                    KeyCode::Char('o') => p.cycle_order(),
+                    KeyCode::Char('a') => {
+                        let targets = p.targets();
+                        if !targets.is_empty() {
+                            open = Some(Panel::Assign(Box::new(AssignPanel::new(targets))));
+                        }
+                    }
+                    KeyCode::Enter => {
+                        open = p.selected().map(|d| {
+                            Panel::Device(DevicePanel {
+                                id: 0,
+                                device: Box::new(d.clone()),
+                                lookup: d.id.clone(),
+                                detail_status: None,
+                                issues: IssueSlot::default(),
+                            })
+                        });
+                    }
+                    _ => return self.common_key(code),
+                }
+            }
+            Panel::Assign(p) => match p.handle_key(code) {
+                AssignAction::Handled => {}
+                AssignAction::Back => return self.pop(),
+                AssignAction::Unhandled => return self.common_key(code),
+                AssignAction::Submit { site_id } => {
+                    return Outcome::Handled(vec![Request::Assign {
+                        panel: p.id,
+                        device_ids: p.devices.iter().map(|d| d.id.clone()).collect(),
+                        site_id,
+                    }]);
+                }
+            },
         }
         if resort {
             self.cycle_sort();
@@ -764,8 +1042,15 @@ impl DrillDown {
     }
 
     fn pop(&mut self) -> Outcome {
-        self.stack.pop();
+        let popped = self.stack.pop();
         self.sync_live();
+        // The view below shows sites, so refresh it after an assignment.
+        if let Some(Panel::Assign(p)) = popped
+            && matches!(p.stage, assign::Stage::Done(_))
+            && self.is_open()
+        {
+            return Outcome::Handled(self.reload());
+        }
         Outcome::Handled(Vec::new())
     }
 
@@ -861,11 +1146,24 @@ impl DrillDown {
                 p.render(frame, body);
                 p.hint().into()
             }
+            Panel::Inventory(p) => {
+                p.render(frame, body);
+                p.hint()
+            }
+            Panel::Assign(p) => {
+                p.render(frame, body);
+                p.hint().into()
+            }
         };
-        frame.render_widget(
-            Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
-            footer,
-        );
+        let (shown, total) = top.counts();
+        let search = top.search().and_then(|s| s.line(shown, total));
+        match search {
+            Some(line) => frame.render_widget(Paragraph::new(line), footer),
+            None => frame.render_widget(
+                Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
+                footer,
+            ),
+        }
     }
 }
 
@@ -873,13 +1171,6 @@ fn loaded_len<T>(data: &Option<Loaded<Vec<T>>>) -> usize {
     match data {
         Some(Ok(items)) => items.len(),
         _ => 0,
-    }
-}
-
-fn selected<'a, T>(data: &'a Option<Loaded<Vec<T>>>, state: &TableState) -> Option<&'a T> {
-    match data {
-        Some(Ok(items)) => items.get(state.selected()?),
-        _ => None,
     }
 }
 
@@ -1059,60 +1350,22 @@ fn render_device_table(frame: &mut Frame, area: Rect, p: &mut SitePanel) {
     let Some(Ok(devices)) = &p.devices else {
         return;
     };
-    let rows = devices.iter().map(|d| {
-        let score = d
-            .metrics_details
-            .as_ref()
-            .and_then(|m| m.overall_health_score);
-        let reach = d.communication_state.clone().unwrap_or_default();
-        let reach_color = if reach.eq_ignore_ascii_case("reachable") {
-            Color::Green
-        } else if reach.is_empty() {
-            Color::DarkGray
-        } else {
-            Color::Red
-        };
-        Row::new(vec![
-            Cell::from(score_text(score)).style(Style::default().fg(score_color(score))),
-            Cell::from(d.name.clone().unwrap_or_default()),
-            Cell::from(d.management_ip_address.clone().unwrap_or_default()),
-            Cell::from(format!(
-                "{} {}",
-                d.device_family.as_deref().unwrap_or_default(),
-                d.device_role.as_deref().unwrap_or_default()
-            )),
-            Cell::from(reach).style(Style::default().fg(reach_color)),
-            Cell::from(d.client_count.map_or(String::new(), |c| c.to_string())),
-            Cell::from(short_site(d.site_hierarchy.as_deref(), 2)),
-        ])
-    });
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(6),
-            Constraint::Min(20),
-            Constraint::Length(15),
-            Constraint::Length(28),
-            Constraint::Length(12),
-            Constraint::Length(7),
-            Constraint::Length(24),
-        ],
-    )
-    .header(
-        Row::new([
-            "Health",
-            "Name",
-            "IP",
-            "Family / role",
-            "Reach",
-            "Clients",
-            "Site",
-        ])
-        .style(Style::default().add_modifier(Modifier::BOLD)),
-    )
-    .row_highlight_style(highlight())
-    .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, area, &mut p.device_rows);
+    let shown: Vec<&AssuranceDevice> = devices
+        .iter()
+        .filter(|d| device_matches(&p.device_search, d))
+        .collect();
+    if shown.is_empty() {
+        frame.render_widget(Paragraph::new(dim("No devices match the search.")), area);
+        return;
+    }
+    render_devices(
+        frame,
+        area,
+        &shown,
+        &mut p.device_rows,
+        |_| false,
+        &Default::default(),
+    );
 }
 
 /// Score bar for device health (scores are 1-10).
@@ -1536,6 +1789,106 @@ mod tests {
         start_time: 1000,
         end_time: 2000,
     };
+
+    #[tokio::test]
+    async fn lists_devices_finds_unassigned_ones_and_assigns_them_to_a_floor() {
+        let server = MockServer::start(|req| {
+            let wrap = |v: Value| (200, json!({"response": v}).to_string());
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/dna/data/api/v1/networkDevices") => wrap(json!([
+                    {"id":"sw1","name":"W01-SW1","deviceFamily":"Switches and Hubs",
+                     "siteHierarchy":"Global/Nashville/W01"},
+                    {"id":"ap1","name":"W01-AP7","deviceFamily":"Unified AP",
+                     "siteHierarchy":""}
+                ])),
+                ("GET", "/dna/intent/api/v1/networkDevices/notAssignedToSite") => {
+                    wrap(json!({"deviceIds":["ap1","ap2"]}))
+                }
+                ("GET", "/dna/intent/api/v1/network-device") => wrap(json!([
+                    {"id":"ap2","hostname":"W02-AP1","family":"Unified AP",
+                     "managementIpAddress":"10.0.0.2"}
+                ])),
+                ("GET", "/dna/intent/api/v1/sites") => wrap(json!([
+                    {"id":"g","name":"Global","nameHierarchy":"Global","type":"global"},
+                    {"id":"b1","name":"W01","nameHierarchy":"Global/Nashville/W01",
+                     "type":"building"},
+                    {"id":"f1","name":"Floor 1","nameHierarchy":"Global/Nashville/W01/Floor 1",
+                     "type":"floor"},
+                    {"id":"f2","name":"Floor 2","nameHierarchy":"Global/Nashville/W01/Floor 2",
+                     "type":"floor"}
+                ])),
+                ("POST", "/dna/intent/api/v1/networkDevices/assignToSite/apply") => {
+                    wrap(json!({"taskId":"as-1","url":"/task/as-1"}))
+                }
+                (_, "/dna/intent/api/v1/task/as-1") => {
+                    wrap(json!({"id":"as-1","isError":false,"endTime":9}))
+                }
+                _ => (404, "{}".into()),
+            }
+        })
+        .await;
+        let mut drill = DrillDown::default();
+        let requests = drill.open_inventory(true);
+        apply(&mut drill, &server, WINDOW, requests).await;
+        let screen = render_all_sizes(&mut drill);
+        assert!(
+            screen.contains("W01-AP7") && screen.contains("W02-AP1"),
+            "{screen}"
+        );
+        assert!(!screen.contains("W01-SW1"), "{screen}");
+
+        // `/` searches; typed text does not trigger shortcuts.
+        press(&mut drill, KeyCode::Char('/'));
+        assert!(drill.captures_text());
+        type_text(&mut drill, "w02");
+        press(&mut drill, KeyCode::Enter);
+        assert!(!drill.captures_text());
+        let screen = render_all_sizes(&mut drill);
+        assert!(
+            screen.contains("W02-AP1") && !screen.contains("W01-AP7"),
+            "{screen}"
+        );
+        assert!(screen.contains("/w02"), "{screen}");
+        press(&mut drill, KeyCode::Esc);
+        assert_eq!(drill.stack.len(), 1, "Esc clears the search first");
+
+        // Mark both APs and assign them; APs can only go on floors.
+        press(&mut drill, KeyCode::Char(' '));
+        press(&mut drill, KeyCode::Char(' '));
+        let requests = press(&mut drill, KeyCode::Char('a'));
+        apply(&mut drill, &server, WINDOW, requests).await;
+        let screen = render_all_sizes(&mut drill);
+        assert!(
+            screen.contains("Floor 1") && !screen.contains("Nashville/W01 "),
+            "{screen}"
+        );
+        type_text(&mut drill, "floor 2");
+        press(&mut drill, KeyCode::Enter);
+        assert!(
+            press(&mut drill, KeyCode::Enter).is_empty(),
+            "only F8 sends"
+        );
+        let requests = press(&mut drill, KeyCode::F(8));
+        apply(&mut drill, &server, WINDOW, requests).await;
+        assert!(render_all_sizes(&mut drill).contains("Assigned 2 device(s)"));
+        // Going back reloads the list.
+        let requests = press(&mut drill, KeyCode::Esc);
+        assert!(matches!(requests.as_slice(), [Request::Inventory { .. }]));
+
+        let requests = by_path(&server.requests());
+        let assign = &requests["/dna/intent/api/v1/networkDevices/assignToSite/apply"][0];
+        assert_eq!(assign.method, "POST");
+        let mut ids: Vec<String> =
+            serde_json::from_value(assign.body["deviceIds"].clone()).unwrap();
+        ids.sort();
+        assert_eq!(ids, ["ap1", "ap2"]);
+        assert_eq!(assign.body["siteId"], "f2");
+        let lookup = &requests["/dna/intent/api/v1/network-device"][0];
+        assert_eq!(lookup.param("id"), Some("ap2"));
+        let listed = &requests["/dna/data/api/v1/networkDevices"][0];
+        assert_eq!(listed.params("view"), ["configuration", "metrics"]);
+        assert_eq!(listed.param("offset"), Some("1"));
+    }
 
     #[tokio::test]
     async fn traces_an_issue_to_its_device_and_runs_suggested_commands() {

@@ -110,6 +110,29 @@ pub async fn get_device_by_id(
     Ok(found.response)
 }
 
+/// Inventory records for these device UUIDs (the `id` filter takes a comma-separated list).
+pub async fn get_devices_by_ids(
+    client: &reqwest::Client,
+    config: &Config,
+    token: &Token,
+    ids: &[String],
+) -> Result<Vec<AllDevices>> {
+    let url = format!("{}/dna/intent/api/v1/network-device", config.dnac_url);
+    let mut devices = Vec::new();
+    for chunk in ids.chunks(40) {
+        let found: DevicesResponse = http::get_authenticated_with_query(
+            client,
+            config,
+            token,
+            &url,
+            &[("id", chunk.join(","))],
+        )
+        .await?;
+        devices.extend(found.response);
+    }
+    Ok(devices)
+}
+
 /// Hostname and management IP of every wireless controller in inventory.
 pub async fn list_wireless_controllers(
     client: &reqwest::Client,

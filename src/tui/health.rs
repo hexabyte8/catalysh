@@ -25,7 +25,9 @@ use tokio::runtime::Runtime;
 
 use super::common::{Series, TerminalSession, latest_token, render_chart};
 use super::drilldown::{DrillDown, Outcome, Reply, Request};
+use super::search::Search;
 use super::sitetree::SiteTree;
+use super::sitetree::VisibleRow;
 use super::timerange::{PickerAction, Range, RangePicker};
 use crate::api::assurance::{
     MAX_WINDOW_HOURS, TimeWindow, TrendPoint, format_bytes, null_default, trends, value_as_f64,
@@ -137,6 +139,8 @@ fn client_band(detail: ScoreDetail) -> ClientBand {
 pub struct HealthApp {
     pub range: Range,
     picker: Option<RangePicker>,
+    /// `/` filter on the site tree.
+    search: Search,
     generation: u64,
     /// Overview requests (clients, sites, two trends) still running.
     pending: usize,
@@ -174,6 +178,7 @@ impl HealthApp {
         Self {
             range: Range::Last(3),
             picker: None,
+            search: Search::default(),
             generation: 0,
             pending: 0,
             client_total: None,
@@ -420,7 +425,7 @@ impl HealthApp {
     /// requested in this refresh, so a large area does not trigger hundreds of calls.
     fn request_visible_health(&mut self, loader: &Loader) {
         const MARGIN: usize = 20;
-        let rows = self.sites.visible(&self.expanded);
+        let rows = self.rows();
         let (offset, height) = self.viewport;
         let start = offset.saturating_sub(MARGIN).min(rows.len());
         let end = (offset + height.max(1) + MARGIN).min(rows.len());
@@ -450,7 +455,7 @@ impl HealthApp {
     }
 
     fn move_selection(&mut self, delta: isize) {
-        let rows = self.sites.visible(&self.expanded);
+        let rows = self.rows();
         if rows.is_empty() {
             self.selected = None;
             return;
@@ -463,6 +468,41 @@ impl HealthApp {
             .saturating_add(delta)
             .clamp(0, rows.len() as isize - 1) as usize;
         self.selected = Some(self.sites.key(rows[next].index));
+    }
+
+    /// Site rows on screen: the expanded tree, or every match while searching.
+    fn rows(&self) -> Vec<VisibleRow> {
+        if self.search.active() {
+            self.sites.matching(&self.search)
+        } else {
+            self.sites.visible(&self.expanded)
+        }
+    }
+
+    /// Search keys; returns true if the key was used.
+    fn search_key(&mut self, code: KeyCode) -> bool {
+        if self.search.editing {
+            if self.search.edit(code) {
+                self.move_selection(0);
+            }
+            return true;
+        }
+        match code {
+            KeyCode::Char('/') => self.search.start(),
+            KeyCode::Esc if self.search.active() => {
+                self.search.clear();
+                // Keep the site found by the search on screen.
+                let mut current = self.selected_index().and_then(|i| self.sites.parent_of(i));
+                while let Some(i) = current {
+                    if !self.expanded.insert(self.sites.key(i)) {
+                        break;
+                    }
+                    current = self.sites.parent_of(i);
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn toggle_selected(&mut self) {
@@ -543,6 +583,9 @@ fn run_app(
                 }
                 continue;
             }
+            if !app.drill.is_open() && app.search_key(key.code) {
+                continue;
+            }
             match key.code {
                 KeyCode::Char('q') if !app.drill.captures_text() => return Ok(()),
                 KeyCode::Char('w') if !app.drill.captures_text() => {
@@ -580,7 +623,7 @@ fn run_app(
     }
 }
 
-const KEYS: &str = "Tab/w: time range | ↑↓: select | Space: expand/collapse | ←→: collapse/expand | Enter: site issues & devices | r: refresh | q: quit";
+const KEYS: &str = "Tab/w: time range | /: search | ↑↓: select | Space: expand/collapse | ←→: collapse/expand | Enter: site issues & devices | r: refresh | q: quit";
 
 fn ui(frame: &mut Frame, app: &mut HealthApp) {
     let areas = Layout::default()
@@ -653,10 +696,18 @@ fn ui(frame: &mut Frame, app: &mut HealthApp) {
     } else {
         Line::from(KEYS)
     };
-    frame.render_widget(
-        Paragraph::new(status).style(Style::default().fg(Color::DarkGray)),
-        areas[3],
-    );
+    let shown = if app.search.active() {
+        app.rows().len()
+    } else {
+        app.sites.sites.len()
+    };
+    match app.search.line(shown, app.sites.sites.len()) {
+        Some(line) => frame.render_widget(Paragraph::new(line), areas[3]),
+        None => frame.render_widget(
+            Paragraph::new(status).style(Style::default().fg(Color::DarkGray)),
+            areas[3],
+        ),
+    }
 
     if app.drill.is_open() {
         let health = app
@@ -933,7 +984,7 @@ fn render_site_health(frame: &mut Frame, area: Rect, app: &mut HealthApp) {
             .add_modifier(Modifier::BOLD),
     );
 
-    let visible = app.sites.visible(&app.expanded);
+    let visible = app.rows();
     let selected = app.selected_index();
     let rows = visible.iter().map(|row| {
         let site = &app.sites.sites[row.index];

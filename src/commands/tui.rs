@@ -28,6 +28,12 @@ pub enum TuiCommands {
         /// Device hostname, IP address, MAC address, serial number or UUID
         device: String,
     },
+    /// Browse every network device by site, find devices without a site, and assign them
+    Devices {
+        /// Start with only devices that are not assigned to a site
+        #[arg(long)]
+        unassigned: bool,
+    },
     /// View total, wired and wireless Assurance client counts
     Connections {
         #[command(flatten)]

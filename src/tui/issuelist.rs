@@ -17,6 +17,7 @@ use ratatui::{
 
 use super::drilldown::{Loaded, Reply, highlight, priority_color, short_site};
 use super::issuedetail::IssueSort;
+use super::search::Search;
 use crate::api::assurance::{TimeWindow, format_opt_ms, issues::AssuranceIssue};
 use crate::helpers::utils::current_timestamp;
 
@@ -103,6 +104,35 @@ pub struct IssueSlot {
     error: Option<String>,
     /// When the shown list was loaded, if it came from the cache.
     cached_at: Option<Instant>,
+    /// `/` filter; kept across reloads.
+    pub search: Search,
+}
+
+/// Text a search can match: title, category, priority, site, and attribute values
+/// such as device names, MACs and IPs.
+fn issue_matches(search: &Search, issue: &AssuranceIssue) -> bool {
+    let attrs: Vec<String> = issue
+        .additional_attributes
+        .iter()
+        .filter_map(|a| match a.value.as_ref()? {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Null => None,
+            other => Some(other.to_string()),
+        })
+        .collect();
+    search.matches(
+        [
+            issue.title(),
+            issue.name.as_deref().unwrap_or_default(),
+            issue.category.as_deref().unwrap_or_default(),
+            issue.priority.as_deref().unwrap_or_default(),
+            issue.site_hierarchy.as_deref().unwrap_or_default(),
+            issue.entity_id.as_deref().unwrap_or_default(),
+            issue.device_type.as_deref().unwrap_or_default(),
+        ]
+        .into_iter()
+        .chain(attrs.iter().map(String::as_str)),
+    )
 }
 
 impl IssueSlot {
@@ -110,6 +140,7 @@ impl IssueSlot {
     pub fn start(&mut self) {
         *self = Self {
             loading: Some(None),
+            search: std::mem::take(&mut self.search),
             ..Self::default()
         };
     }
@@ -118,6 +149,7 @@ impl IssueSlot {
     pub fn fail(&mut self, error: impl Into<String>) {
         *self = Self {
             data: Some(Err(error.into())),
+            search: std::mem::take(&mut self.search),
             ..Self::default()
         };
     }
@@ -129,29 +161,54 @@ impl IssueSlot {
         }
     }
 
+    /// The rows on screen: every issue that matches the search.
+    pub fn shown(&self) -> Vec<&AssuranceIssue> {
+        self.items()
+            .iter()
+            .filter(|i| issue_matches(&self.search, i))
+            .collect()
+    }
+
+    /// Number of rows on screen.
     pub fn len(&self) -> usize {
-        self.items().len()
+        if self.search.active() {
+            self.shown().len()
+        } else {
+            self.items().len()
+        }
     }
 
     pub fn selected(&self) -> Option<&AssuranceIssue> {
-        self.items().get(self.rows.selected()?)
+        let index = self.rows.selected()?;
+        if self.search.active() {
+            self.shown().get(index).copied()
+        } else {
+            self.items().get(index)
+        }
+    }
+
+    /// The search changed: select the first matching row.
+    pub fn refilter(&mut self) {
+        let len = self.len();
+        self.rows.select((len > 0).then_some(0));
     }
 
     /// Sort the rows, keeping the same issue selected.
     pub fn sort(&mut self, sort: IssueSort) {
+        let current = self.selected().and_then(|i| i.issue_id.clone());
         let Some(Ok(list)) = &mut self.data else {
             return;
         };
-        let current = self
-            .rows
-            .selected()
-            .and_then(|i| list.get(i))
-            .and_then(|i| i.issue_id.clone());
         sort.apply(list);
         let index = current
-            .and_then(|id| list.iter().position(|i| i.issue_id.as_deref() == Some(&id)))
+            .and_then(|id| {
+                self.shown()
+                    .iter()
+                    .position(|i| i.issue_id.as_deref() == Some(&id))
+            })
             .unwrap_or(0);
-        self.rows.select((!list.is_empty()).then_some(index));
+        let len = self.len();
+        self.rows.select((len > 0).then_some(index));
     }
 
     /// Add a page that arrived while loading continues.
@@ -178,7 +235,7 @@ impl IssueSlot {
                 self.error = None;
                 self.data = Some(Ok(list));
             }
-            Err(e) if self.len() > 0 => self.error = Some(e),
+            Err(e) if !self.items().is_empty() => self.error = Some(e),
             Err(e) => self.data = Some(Err(e)),
         }
         self.sort(sort);
@@ -186,7 +243,7 @@ impl IssueSlot {
 
     /// Tab or heading text, e.g. `Issues (150 of 2,000…)`.
     pub fn label(&self, name: &str) -> String {
-        let n = self.len();
+        let n = self.items().len();
         let count = match (&self.data, self.loading, &self.error) {
             (_, Some(Some(total)), _) => format!("{n} of {total}…"),
             (_, Some(None), _) if n > 0 => format!("{n}…"),
@@ -202,7 +259,7 @@ impl IssueSlot {
     fn notice(&self) -> Option<Line<'static>> {
         let dim = Style::default().fg(Color::DarkGray);
         if let Some(total) = self.loading {
-            let mut text = match (total, self.len()) {
+            let mut text = match (total, self.items().len()) {
                 (Some(total), n) => format!("Loading issues: {n} of {total}"),
                 (None, 0) => "Loading issues…".to_string(),
                 (None, n) => format!("Loading issues: {n} so far"),
@@ -217,7 +274,10 @@ impl IssueSlot {
         }
         if let Some(e) = &self.error {
             return Some(Line::styled(
-                format!("Stopped after {} issues: {e} · r: reload", self.len()),
+                format!(
+                    "Stopped after {} issues: {e} · r: reload",
+                    self.items().len()
+                ),
                 Style::default().fg(Color::Red),
             ));
         }
@@ -251,6 +311,14 @@ impl IssueSlot {
             )),
             _ => None,
         };
+        let status = status.or_else(|| {
+            (self.len() == 0 && !self.items().is_empty()).then(|| {
+                Line::styled(
+                    "No issues match the search.",
+                    Style::default().fg(Color::DarkGray),
+                )
+            })
+        });
         if status.is_some() || self.len() == 0 {
             header.extend(status);
             frame.render_widget(Paragraph::new(header), area);
@@ -265,11 +333,15 @@ impl IssueSlot {
             Some(Ok(items)) => items.as_slice(),
             _ => &[],
         };
-        render_table(frame, parts[1], items, &mut self.rows);
+        let shown: Vec<&AssuranceIssue> = items
+            .iter()
+            .filter(|i| issue_matches(&self.search, i))
+            .collect();
+        render_table(frame, parts[1], &shown, &mut self.rows);
     }
 }
 
-fn render_table(frame: &mut Frame, area: Rect, issues: &[AssuranceIssue], state: &mut TableState) {
+fn render_table(frame: &mut Frame, area: Rect, issues: &[&AssuranceIssue], state: &mut TableState) {
     let rows = issues.iter().map(|i| {
         let pri = i.priority.as_deref();
         Row::new(vec![
@@ -306,6 +378,28 @@ mod tests {
 
     fn issue(id: &str, priority: &str) -> AssuranceIssue {
         serde_json::from_value(serde_json::json!({"issueId": id, "priority": priority})).unwrap()
+    }
+
+    #[test]
+    fn search_matches_device_attributes_and_survives_reloads() {
+        let mut slot = IssueSlot::default();
+        let with_device: AssuranceIssue = serde_json::from_value(serde_json::json!({
+            "issueId": "x", "priority": "P2", "name": "AP down",
+            "additionalAttributes": [{"key": "deviceName", "value": "W01-05-AP110"}]
+        }))
+        .unwrap();
+        slot.finish(
+            IssueSort::Priority,
+            Ok(vec![issue("a", "P1"), with_device]),
+            None,
+        );
+        slot.search.query = "ap110".into();
+        slot.refilter();
+        assert_eq!(slot.len(), 1);
+        assert_eq!(slot.selected().unwrap().issue_id.as_deref(), Some("x"));
+        assert_eq!(slot.label("Issues"), " Issues (2) ");
+        slot.start();
+        assert_eq!(slot.search.query, "ap110");
     }
 
     #[test]

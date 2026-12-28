@@ -201,7 +201,7 @@ struct Command {
 }
 
 pub enum RunState {
-    Running(usize),
+    Running(usize, std::time::Instant),
     Done(Loaded<Vec<CommandOutput>>),
 }
 
@@ -354,7 +354,7 @@ impl TriagePanel {
             KeyCode::Char('a') => self.input = Some(String::new()),
             KeyCode::Char('o') if self.run.is_some() => self.show_output = true,
             KeyCode::Enter | KeyCode::Char('x') => {
-                if matches!(self.run, Some(RunState::Running(_))) {
+                if matches!(self.run, Some(RunState::Running(..))) {
                     self.notice = Some("Commands are already running.");
                 } else {
                     let commands: Vec<String> = self
@@ -366,7 +366,8 @@ impl TriagePanel {
                     if commands.is_empty() {
                         self.notice = Some("Select at least one command with Space.");
                     } else {
-                        self.run = Some(RunState::Running(commands.len()));
+                        self.run =
+                            Some(RunState::Running(commands.len(), std::time::Instant::now()));
                         self.show_output = true;
                         self.scroll = 0;
                         return TriageAction::Run {
@@ -428,9 +429,18 @@ impl TriagePanel {
         if self.show_output {
             let mut lines = vec![Line::styled(runs_on, dim), Line::raw("")];
             match &self.run {
-                Some(RunState::Running(n)) => lines.push(Line::raw(format!(
-                    "Running {n} command(s); Command Runner can take a minute..."
-                ))),
+                Some(RunState::Running(n, started)) => {
+                    let waiting = super::common::Waiting {
+                        started: *started,
+                        task_id: None,
+                        progress: None,
+                    };
+                    let mut spinner = waiting.lines(&format!(
+                        "Running {n} command(s); Command Runner can take a minute"
+                    ));
+                    spinner.truncate(1);
+                    lines.extend(spinner);
+                }
                 Some(RunState::Done(Err(e))) => lines.push(Line::styled(
                     format!("Failed: {e}"),
                     Style::default().fg(Color::Red),

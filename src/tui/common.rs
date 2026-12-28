@@ -186,3 +186,56 @@ pub fn centered(area: Rect, width_pct: u16, height_pct: u16) -> Rect {
         ])
         .split(vertical[1])[1]
 }
+
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// A request in flight: a spinner, how long it has run, and the task's latest status.
+pub struct Waiting {
+    pub started: std::time::Instant,
+    pub task_id: Option<String>,
+    pub progress: Option<String>,
+}
+
+impl Waiting {
+    pub fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            task_id: None,
+            progress: None,
+        }
+    }
+
+    /// Record the latest status reported for the task.
+    pub fn update(&mut self, task_id: String, progress: Option<String>) {
+        self.task_id = Some(task_id);
+        if progress.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+            self.progress = progress;
+        }
+    }
+
+    pub fn lines(&self, what: &str) -> Vec<ratatui::text::Line<'static>> {
+        use ratatui::{
+            style::{Color, Style},
+            text::{Line, Span},
+        };
+        let elapsed = self.started.elapsed();
+        let frame = SPINNER[(elapsed.as_millis() / 100) as usize % SPINNER.len()];
+        let dim = Style::default().fg(Color::DarkGray);
+        let mut lines = vec![Line::from(vec![
+            Span::styled(format!("{frame} "), Style::default().fg(Color::Cyan)),
+            Span::raw(what.to_string()),
+            Span::styled(format!("  {}s", elapsed.as_secs()), dim),
+        ])];
+        lines.push(Line::styled(
+            match &self.task_id {
+                Some(id) => format!("  Task {id}"),
+                None => "  Waiting for Catalyst Center to accept the request…".into(),
+            },
+            dim,
+        ));
+        if let Some(progress) = &self.progress {
+            lines.push(Line::styled(format!("  Progress: {progress}"), dim));
+        }
+        lines
+    }
+}

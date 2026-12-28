@@ -174,6 +174,47 @@ impl SiteTree {
         rows
     }
 
+    /// Sites whose name or path matches the search, with their parents, fully expanded.
+    pub fn matching(&self, search: &super::search::Search) -> Vec<VisibleRow> {
+        let mut keep = HashSet::new();
+        for index in 0..self.sites.len() {
+            let site = &self.sites[index];
+            if search.matches([
+                site.display_name(),
+                site.name_hierarchy.as_deref().unwrap_or_default(),
+            ]) {
+                let mut current = Some(index);
+                // Guard against parent cycles.
+                while let Some(i) = current.filter(|i| keep.insert(*i)) {
+                    current = self.parent_of(i);
+                }
+            }
+        }
+        let mut rows = Vec::new();
+        let mut stack: Vec<(usize, usize)> = self
+            .roots
+            .iter()
+            .rev()
+            .filter(|r| keep.contains(r))
+            .map(|&r| (r, 0))
+            .collect();
+        while let Some((index, depth)) = stack.pop() {
+            let kids: Vec<usize> = self
+                .children
+                .get(&index)
+                .map(|c| c.iter().copied().filter(|c| keep.contains(c)).collect())
+                .unwrap_or_default();
+            rows.push(VisibleRow {
+                index,
+                depth,
+                has_children: self.has_children(index),
+                expanded: !kids.is_empty(),
+            });
+            stack.extend(kids.into_iter().rev().map(|c| (c, depth + 1)));
+        }
+        rows
+    }
+
     /// "Global / Area / Building" path from the top of the hierarchy.
     pub fn path(&self, index: usize) -> String {
         if let Some(path) = self.sites[index].name_hierarchy.as_deref() {
@@ -258,6 +299,27 @@ mod tests {
         let f2 = tree.index_of("f2").unwrap();
         assert_eq!(tree.path(f2), "Global / Nashville / Nashville HQ / Floor 2");
         assert!(!tree.has_children(tree.index_of("mid").unwrap()));
+    }
+
+    #[test]
+    fn search_shows_matching_sites_under_their_parents() {
+        let tree = SiteTree::new(vec![
+            site("g", None, "Global", "global"),
+            site("a", Some("g"), "Nashville", "area"),
+            site("b1", Some("a"), "Medical Center East", "building"),
+            site("b2", Some("a"), "Children's Hospital", "building"),
+            floor("f1", "b1", "Floor 4", 4.0),
+        ]);
+        let search = crate::tui::search::Search {
+            query: "east".into(),
+            ..Default::default()
+        };
+        let names: Vec<&str> = tree
+            .matching(&search)
+            .iter()
+            .map(|r| tree.sites[r.index].display_name())
+            .collect();
+        assert_eq!(names, ["Global", "Nashville", "Medical Center East"]);
     }
 
     #[test]

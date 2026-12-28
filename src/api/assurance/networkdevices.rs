@@ -122,6 +122,44 @@ pub async fn list_site_devices(
     Ok(devices)
 }
 
+/// Page size of the network devices API (its maximum).
+const DEVICE_PAGE: usize = 500;
+/// Stop after this many pages (50,000 devices), in case a controller ignores the offset.
+const MAX_DEVICE_PAGES: usize = 100;
+
+/// Every network device Assurance knows, with site and health, by name.
+pub async fn list_all_devices(
+    client: &Client,
+    config: &Config,
+    token: &Token,
+) -> Result<Vec<AssuranceDevice>> {
+    let url = format!("{}/dna/data/api/v1/networkDevices", config.dnac_url);
+    let mut devices: Vec<AssuranceDevice> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for page in 0..MAX_DEVICE_PAGES {
+        let params = [
+            ("view", "configuration".to_string()),
+            ("view", "metrics".to_string()),
+            ("limit", DEVICE_PAGE.to_string()),
+            ("offset", (page * DEVICE_PAGE + 1).to_string()),
+        ];
+        let listed: PagedResponse<AssuranceDevice> =
+            http::get_authenticated_with_query(client, config, token, &url, &params).await?;
+        let full = listed.response.len() >= DEVICE_PAGE;
+        let before = devices.len();
+        for device in listed.response {
+            if device.id.as_ref().is_none_or(|id| seen.insert(id.clone())) {
+                devices.push(device);
+            }
+        }
+        if !full || devices.len() == before {
+            break;
+        }
+    }
+    devices.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(devices)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InterfaceStats {

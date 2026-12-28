@@ -18,12 +18,12 @@ use ratatui::{
 use reqwest::Client;
 use serde_json::{Value, json};
 
-use super::common::{centered, scroll_key};
+use super::common::{Waiting, centered, scroll_key};
 use super::drilldown::Loaded;
 use crate::api::{
     authentication::auth::Token,
     devices::getdevicelist::{get_device_by_id, list_wireless_controllers},
-    task::{Task, follow_task},
+    task::{Task, follow_task_with},
     wireless::accesspointconfig::{configure_access_points, get_ap_configuration},
 };
 use crate::app::config::Config;
@@ -599,7 +599,7 @@ pub struct ApResult {
 pub enum Stage {
     Edit,
     Review(Value),
-    Submitting,
+    Submitting(Waiting),
     Done(ApResult),
 }
 
@@ -743,6 +743,7 @@ pub async fn submit(
     payload: &Value,
     poll: Duration,
     max_wait: Duration,
+    on_status: impl Fn(&str, &Task),
 ) -> ApResult {
     let task_id = match configure_access_points(client, config, token, payload).await {
         Ok(id) => id,
@@ -753,10 +754,13 @@ pub async fn submit(
             };
         }
     };
-    let status = follow_task(client, config, token, &task_id, poll, max_wait)
-        .await
-        .map(Box::new)
-        .map_err(|e| format!("{e:#}"));
+    on_status(&task_id, &Task::default());
+    let status = follow_task_with(client, config, token, &task_id, poll, max_wait, |task| {
+        on_status(&task_id, task)
+    })
+    .await
+    .map(Box::new)
+    .map_err(|e| format!("{e:#}"));
     ApResult {
         task_id: Ok(task_id),
         status: Some(status),
@@ -931,14 +935,14 @@ impl ApPanel {
                 KeyCode::Esc => self.stage = Stage::Edit,
                 KeyCode::F(8) => {
                     let payload = payload.clone();
-                    self.stage = Stage::Submitting;
+                    self.stage = Stage::Submitting(Waiting::new());
                     return ApAction::Submit(payload);
                 }
                 code => {
                     scroll_key(&mut self.scroll, code);
                 }
             },
-            Stage::Submitting => {}
+            Stage::Submitting(_) => {}
             Stage::Done(_) => match code {
                 KeyCode::Esc | KeyCode::Backspace => return ApAction::Back,
                 _ => return ApAction::Unhandled,
@@ -958,7 +962,7 @@ impl ApPanel {
             (Some(Ok(_)), Stage::Review(_)) => {
                 "F8: apply to the AP | PgUp/PgDn: scroll | Esc: edit"
             }
-            (Some(Ok(_)), Stage::Submitting) => "Waiting for Catalyst Center...",
+            (Some(Ok(_)), Stage::Submitting(_)) => "Waiting for Catalyst Center...",
             _ => "r: reload current settings | Esc: back | q: quit",
         }
     }
@@ -1140,9 +1144,14 @@ impl ApPanel {
                 );
                 lines
             }
-            Stage::Submitting => vec![Line::raw(format!(
-                "Applying the configuration to {ap}; following the Catalyst Center task..."
-            ))],
+            Stage::Submitting(waiting) => {
+                let mut lines = vec![
+                    Line::styled(ap, Style::default().add_modifier(Modifier::BOLD)),
+                    Line::raw(""),
+                ];
+                lines.extend(waiting.lines("Applying the configuration"));
+                lines
+            }
             Stage::Done(result) => {
                 let mut lines = vec![Line::styled(
                     ap,
@@ -1406,6 +1415,7 @@ mod tests {
         })
         .await;
         let payload = form(&[(Setting::Led, "on")]).payload(MAC, None).unwrap();
+        let seen = std::sync::Mutex::new(Vec::new());
         let result = submit(
             &server.client,
             &server.config,
@@ -1413,8 +1423,21 @@ mod tests {
             &payload,
             Duration::ZERO,
             Duration::ZERO,
+            |id, task| {
+                seen.lock()
+                    .unwrap()
+                    .push((id.to_string(), task.failure_reason.clone()))
+            },
         )
         .await;
+        // The view hears about the task as soon as it exists, then each status.
+        assert_eq!(
+            seen.into_inner().unwrap(),
+            [
+                ("t1".to_string(), None),
+                ("t1".to_string(), Some("AP not joined".to_string()))
+            ]
+        );
         assert_eq!(result.task_id.as_deref(), Ok("t1"));
         assert!(matches!(&result.status,
             Some(Ok(task)) if task.failure_reason.as_deref() == Some("AP not joined")));
